@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The benchmark skips the proofs, so that it builds in seconds. `bazel build //:rattlejson` proves the library.
+rattle_binary(
+    name = "bench",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+    deps = [
+        "//:rattlejson",
+        "@rattle//library/std",
+    ],
+)

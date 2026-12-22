@@ -1,0 +1,34 @@
+"""rattlejson, a fast, iterative JSON library for Rattle."""
+
+module(
+    name = "rattlejson",
+    version = "0.1.1",
+)
+
+# Rattle has no package registry, so this expects a clone of
+# https://github.com/anthropics/rattle next to this folder, with its compiler built.
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+# Rattle builds its proof checker, AnTT, with Rust, and leaves the choice of compiler to the root
+# module. These settings are the ones in Rattle's own MODULE.bazel.
+bazel_dep(name = "rules_rust", version = "0.74.0")
+
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2024",
+    extra_exec_rustc_flags = ["-Clink-arg=-fuse-ld=bfd"],
+    # AnTT overflows its stack if it isn't optimized, and its cache tells builds apart by their ids.
+    extra_rustc_flags = [
+        "-Copt-level=3",
+        "-Clink-arg=-fuse-ld=bfd",
+        "-Clink-arg=-Wl,--build-id=sha1",
+    ],
+    versions = ["nightly/2026-08-15"],
+)
+use_repo(rust, "rust_toolchains")
+
+register_toolchains("@rust_toolchains//:all")
