@@ -3,11 +3,14 @@
 //! Each figure is the best of several rounds, in MiB of JSON per second.
 
 use std::hint::black_box;
+use std::io::{self, Read};
 use std::time::Instant;
 
-use rattlejson::{Event, Parser, StreamParser, Writer};
+use rattlejson::{Event, Parser, PushParser, StreamParser, Writer};
 
 const TARGET: usize = 16 * 1024 * 1024;
+/// What one TCP segment usually carries.
+const CHUNK: usize = 1460;
 const ROUNDS: usize = 9;
 
 /// A small fixed generator (xorshift64).
@@ -105,6 +108,118 @@ fn nested() -> String {
     out
 }
 
+/// Small messages, one per line, like calls to a service. Gives the text and each one's end.
+fn messages(random: &mut Random) -> (String, Vec<usize>) {
+    let mut out = String::new();
+    let mut ends = Vec::new();
+    while out.len() < TARGET {
+        out.push_str(&format!(
+            "{{\"id\":{},\"method\":\"orders.update\",\"params\":{{\"user\":\"user{}\",\"price\":{}.{:02},\"count\":{},\"open\":{},\"note\":null}},\"time\":17979{:08}}}\n",
+            ends.len(),
+            random.below(100000),
+            random.below(1000),
+            random.below(100),
+            random.below(50),
+            random.below(2) == 0,
+            random.below(100000000),
+        ));
+        ends.push(out.len());
+    }
+    (out, ends)
+}
+
+/// Gives one segment at a time.
+struct Segments<'a>(&'a [u8]);
+
+impl<'a> Read for Segments<'a> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let count = CHUNK.min(self.0.len()).min(out.len());
+        out[..count].copy_from_slice(&self.0[..count]);
+        self.0 = &self.0[count..];
+        Ok(count)
+    }
+}
+
+/// A new parser for each message, as when each one comes in a frame of its own.
+fn framed(input: &[u8], ends: &[usize]) -> usize {
+    let mut count = 0;
+    let mut start = 0;
+    for &end in ends {
+        count += events(&input[start..end]);
+        start = end;
+    }
+    count
+}
+
+/// One parser that reads a whole connection.
+fn connection(input: &[u8], _ends: &[usize]) -> usize {
+    let mut parser = StreamParser::new(Segments(input)).with_many_documents();
+    let mut count = 0;
+    loop {
+        match parser.next_event() {
+            Ok(Some(_)) => count += 1,
+            Ok(None) => return count,
+            Err(_) => panic!("the benchmark's input is malformed"),
+        }
+    }
+}
+
+/// One parser that is handed each segment.
+fn pushed(input: &[u8], _ends: &[usize]) -> usize {
+    let mut parser = PushParser::new().with_many_documents();
+    let mut count = 0;
+    for segment in input.chunks(CHUNK) {
+        parser.push(segment);
+        loop {
+            match parser.next_event() {
+                Ok(Some(_)) => count += 1,
+                Ok(None) => break,
+                Err(_) => panic!("the benchmark's input is malformed"),
+            }
+        }
+    }
+    count
+}
+
+/// Writes messages of the same shape from plain values, and flushes after each.
+fn written(_input: &[u8], ends: &[usize]) -> usize {
+    let mut writer = Writer::new(Vec::new()).with_many_documents();
+    let mut length = 0;
+    for id in 0..ends.len() as u64 {
+        if message(&mut writer, id).is_err() {
+            panic!("the writer refused a message");
+        }
+        length += black_box(writer.get_ref()).len();
+        writer.get_mut().clear();
+    }
+    length
+}
+
+fn message(writer: &mut Writer<Vec<u8>>, id: u64) -> io::Result<()> {
+    writer.begin_object()?;
+    writer.key("id")?;
+    writer.u64(id)?;
+    writer.key("method")?;
+    writer.string("orders.update")?;
+    writer.key("params")?;
+    writer.begin_object()?;
+    writer.key("user")?;
+    writer.string("user12345")?;
+    writer.key("price")?;
+    writer.f64((id % 100000) as f64 / 100.0)?;
+    writer.key("count")?;
+    writer.u64(id % 50)?;
+    writer.key("open")?;
+    writer.bool(id % 2 == 0)?;
+    writer.key("note")?;
+    writer.null()?;
+    writer.end_object()?;
+    writer.key("time")?;
+    writer.u64(1797900000000 + id)?;
+    writer.end_object()?;
+    writer.flush()
+}
+
 fn events(input: &[u8]) -> usize {
     let mut count = 0;
     for event in Parser::new(input) {
@@ -168,6 +283,20 @@ fn copy(input: &[u8]) -> usize {
     }
 }
 
+/// The best time for one message, in nanoseconds.
+fn per_message(input: &[u8], ends: &[usize], work: fn(&[u8], &[usize]) -> usize) -> f64 {
+    let mut best = f64::INFINITY;
+    for _ in 0..ROUNDS {
+        let start = Instant::now();
+        black_box(work(black_box(input), black_box(ends)));
+        let seconds = start.elapsed().as_secs_f64();
+        if seconds < best {
+            best = seconds;
+        }
+    }
+    best * 1e9 / ends.len() as f64
+}
+
 fn measure(input: &[u8], work: fn(&[u8]) -> usize) -> f64 {
     let mut best = f64::INFINITY;
     for _ in 0..ROUNDS {
@@ -205,4 +334,19 @@ fn main() {
             measure(input, copy),
         );
     }
+
+    let (text, ends) = messages(&mut random);
+    let input = text.as_bytes();
+    println!();
+    println!("Messages of {} bytes on average, ns per message", input.len() / ends.len());
+    println!();
+    println!("| Framed | Connection | Pushed | Written |");
+    println!("|---:|---:|---:|---:|");
+    println!(
+        "| {:.0} | {:.0} | {:.0} | {:.0} |",
+        per_message(input, &ends, framed),
+        per_message(input, &ends, connection),
+        per_message(input, &ends, pushed),
+        per_message(input, &ends, written),
+    );
 }

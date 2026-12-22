@@ -1,6 +1,6 @@
 use std::io::{self, Read};
 
-use crate::{Error, ErrorKind, Event, Parser, StreamError, StreamParser, Writer};
+use crate::{Error, ErrorKind, Event, Parser, PushParser, StreamError, StreamParser, Writer};
 
 /// Gives at most `step` bytes per read, and is interrupted before each one.
 struct Trickle<'a> {
@@ -62,14 +62,41 @@ fn walk_stream(input: &[u8], step: usize, capacity: usize) -> (String, Option<Er
     }
 }
 
+fn walk_push(input: &[u8], step: usize) -> (String, Option<Error>) {
+    let mut out = String::new();
+    let mut parser = PushParser::new();
+    let mut at = 0;
+    loop {
+        if at < input.len() {
+            let next = at.saturating_add(step).min(input.len());
+            parser.push(&input[at..next]);
+            at = next;
+        } else {
+            parser.end();
+        }
+        loop {
+            match parser.next_event() {
+                Ok(Some(event)) => show(&event, &mut out),
+                Ok(None) => break,
+                Err(error) => return (out, Some(error)),
+            }
+        }
+        if parser.is_ended() {
+            return (out, None);
+        }
+    }
+}
+
 /// Every way of cutting up the input has to give the same events and the same error.
 fn check(input: &[u8]) -> (String, Option<Error>) {
     let whole = walk(input);
     for step in 1..18 {
         assert_eq!(walk_stream(input, step, 1), whole);
         assert_eq!(walk_stream(input, step, 16), whole);
+        assert_eq!(walk_push(input, step), whole);
     }
     assert_eq!(walk_stream(input, usize::MAX, 65536), whole);
+    assert_eq!(walk_push(input, usize::MAX), whole);
     whole
 }
 
@@ -294,4 +321,404 @@ fn copies_events() {
         writer.event(&event.unwrap()).unwrap();
     }
     assert_eq!(writer.finish().unwrap(), input.as_bytes());
+}
+
+#[test]
+fn tracks_mixed_nesting() {
+    // Crosses the 64 and 128 levels at which the stack of containers moves to another word.
+    let mut input = String::new();
+    let mut close = String::new();
+    for level in 0..200 {
+        if level % 3 == 0 {
+            input.push_str("{\"k\":");
+            close.insert(0, '}');
+        } else {
+            input.push('[');
+            close.insert(0, ']');
+        }
+    }
+    input.push('1');
+    input.push_str(&close);
+    assert_eq!(check(input.as_bytes()).1, None);
+    let mut writer = Writer::new(Vec::new());
+    for event in Parser::from_text(&input) {
+        writer.event(&event.unwrap()).unwrap();
+    }
+    assert_eq!(writer.finish().unwrap(), input.as_bytes());
+
+    for level in [1, 63, 64, 65, 128, 129, 200] {
+        let at = input.len() - level;
+        let mut wrong = input.clone().into_bytes();
+        wrong[at] = if wrong[at] == b'}' { b']' } else { b'}' };
+        refuses(&wrong, ErrorKind::UnexpectedByte, at);
+    }
+}
+
+#[test]
+fn converts_floats_like_std() {
+    let texts = [
+        "0", "-0", "-0.0", "0e5", "1", "0.1", "-179.123456789", "9007199254740992", "9007199254740993",
+        "9007199254740993.0", "1e22", "1e23", "1e-22", "1e-23", "123456789e22", "1.5E+3", "2.5e-3", "1e400",
+        "1e-400", "1e0000000001", "1e99999999999", "0.0000000000000001", "999999999999999999", "9999999999999999999",
+        "0.30000000000000004", "1.7976931348623157e308", "4.9e-324",
+    ];
+    for text in texts {
+        match Parser::from_text(text).next() {
+            Some(Ok(Event::Number(number))) => {
+                assert_eq!(number.as_f64().to_bits(), text.parse::<f64>().unwrap().to_bits());
+            }
+            _ => panic!("{} should be a number", text),
+        }
+    }
+}
+
+#[test]
+fn converts_integers_at_their_limits() {
+    let texts = [
+        "0", "-0", "-1", "999999999999999999", "-99999999999999999", "9223372036854775807", "9223372036854775808",
+        "-9223372036854775808", "-9223372036854775809", "9999999999999999999", "18446744073709551615",
+        "18446744073709551616",
+    ];
+    for text in texts {
+        match Parser::from_text(text).next() {
+            Some(Ok(Event::Number(number))) => {
+                assert_eq!(number.as_i64(), text.parse::<i64>().ok());
+                assert_eq!(number.as_u64(), text.parse::<u64>().ok());
+            }
+            _ => panic!("{} should be a number", text),
+        }
+    }
+}
+
+#[test]
+fn walks_many_documents() {
+    for input in ["{\"a\":1}\n[2]\n\n3 \"x\"\n", "{\"a\":1}[2]3\"x\""] {
+        for step in 1..10 {
+            let reader = Trickle { left: input.as_bytes(), step, interrupted: false };
+            let mut parser = StreamParser::with_capacity(1, reader).with_many_documents();
+            let mut out = String::new();
+            while let Some(event) = parser.next_event().unwrap() {
+                show(&event, &mut out);
+                if parser.depth() == 0 {
+                    out.push(';');
+                }
+            }
+            assert_eq!(out, "{k<a>n<1>};[n<2>];n<3>;s<x>;");
+        }
+        assert_eq!(Parser::from_text(input).with_many_documents().filter(|event| event.is_ok()).count(), 9);
+    }
+    for input in ["", " \n"] {
+        assert!(Parser::from_text(input).with_many_documents().next().is_none());
+    }
+    let error = Parser::from_text("1\n[2").with_many_documents().last();
+    assert!(matches!(error, Some(Err(Error { kind: ErrorKind::UnexpectedEnd, offset: 4 }))));
+    let error = Parser::from_text("1,2").with_many_documents().last();
+    assert!(matches!(error, Some(Err(Error { kind: ErrorKind::UnexpectedByte, offset: 1 }))));
+}
+
+/// Gives one document, and then fails the test if it is read again.
+struct Live<'a>(&'a [u8]);
+
+impl<'a> Read for Live<'a> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        assert!(!self.0.is_empty(), "read past the end of a whole document");
+        let count = self.0.len().min(out.len());
+        out[..count].copy_from_slice(&self.0[..count]);
+        self.0 = &self.0[count..];
+        Ok(count)
+    }
+}
+
+#[test]
+fn gives_a_document_without_waiting_for_the_next() {
+    let mut parser = StreamParser::new(Live(b"{\"a\":[1]}")).with_many_documents();
+    let mut count = 0;
+    loop {
+        assert!(parser.next_event().unwrap().is_some());
+        count += 1;
+        if parser.depth() == 0 {
+            break;
+        }
+    }
+    assert_eq!(count, 6);
+}
+
+#[test]
+fn skips_values() {
+    let input = "{\"a\":{\"x\":[1,{}]},\"b\":7,\"a\":[],\"b\":8,\"a\":\"s\"}";
+    let mut slice = Parser::from_text(input);
+    let mut stream = StreamParser::with_capacity(1, input.as_bytes());
+    let mut seen = Vec::new();
+    while let Some(event) = slice.next_event().unwrap() {
+        match event {
+            Event::Key(key) if key.equals("a") => slice.skip_value().unwrap(),
+            Event::Number(number) => seen.push(number.as_i64()),
+            _ => {}
+        }
+    }
+    loop {
+        let skip = match stream.next_event().unwrap() {
+            Some(Event::Key(key)) => key.equals("a"),
+            Some(Event::Number(number)) => {
+                seen.push(number.as_i64());
+                false
+            }
+            Some(_) => false,
+            None => break,
+        };
+        if skip {
+            stream.skip_value().unwrap();
+        }
+    }
+    assert_eq!(seen, vec![Some(7), Some(8), Some(7), Some(8)]);
+}
+
+#[test]
+fn writes_indented_documents() {
+    let mut writer = Writer::new(Vec::new()).with_indent(2);
+    for event in Parser::from_text("{\"a\":[1,{\"b\":null}],\"c\":[],\"d\":{}}") {
+        writer.event(&event.unwrap()).unwrap();
+    }
+    let written = String::from_utf8(writer.finish().unwrap()).unwrap();
+    let expected = "{\n  \"a\": [\n    1,\n    {\n      \"b\": null\n    }\n  ],\n  \"c\": [],\n  \"d\": {}\n}";
+    assert_eq!(written, expected);
+}
+
+#[test]
+fn writes_many_documents() {
+    let mut writer = Writer::new(Vec::new()).with_many_documents();
+    writer.i64(i64::MIN).unwrap();
+    writer.begin_array().unwrap();
+    writer.u64(u64::MAX).unwrap();
+    writer.i64(0).unwrap();
+    writer.end_array().unwrap();
+    assert_eq!(writer.finish().unwrap(), b"-9223372036854775808\n[18446744073709551615,0]\n");
+
+    assert_eq!(Writer::new(Vec::new()).with_many_documents().finish().unwrap(), b"");
+    let mut writer = Writer::new(Vec::new()).with_many_documents();
+    writer.begin_object().unwrap();
+    writer.key("a").unwrap();
+    assert!(writer.finish().is_err());
+}
+
+/// Keeps what it was given, in a place that the test can see.
+struct Shared<'a>(&'a std::cell::RefCell<Vec<u8>>);
+
+impl<'a> io::Write for Shared<'a> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn flushes_on_request() {
+    let seen = std::cell::RefCell::new(Vec::new());
+    let mut writer = Writer::new(Shared(&seen));
+    writer.begin_array().unwrap();
+    writer.i64(1).unwrap();
+    writer.flush().unwrap();
+    assert_eq!(*seen.borrow(), b"[1");
+    writer.end_array().unwrap();
+    writer.finish().unwrap();
+    assert_eq!(*seen.borrow(), b"[1]");
+}
+
+#[test]
+fn writes_long_and_escaped_strings() {
+    // Sizes around the writer's buffer, with an escape at the end of each.
+    for length in [0, 1, 7, 8, 9, 16370, 16383, 16384, 16385, 50000] {
+        let text = "y".repeat(length) + "\"\u{1f}\t" + &"z".repeat(length % 13);
+        let mut writer = Writer::new(Vec::new());
+        writer.begin_array().unwrap();
+        writer.string(&text).unwrap();
+        writer.string(&text).unwrap();
+        writer.end_array().unwrap();
+        let written = writer.finish().unwrap();
+        let mut count = 0;
+        for event in Parser::new(&written) {
+            if let Event::String(read) = event.unwrap() {
+                assert_eq!(read.decode(), text);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2);
+    }
+}
+
+/// A socket that has nothing to read before every byte.
+struct Sleepy<'a> {
+    left: &'a [u8],
+    ready: bool,
+}
+
+impl<'a> Read for Sleepy<'a> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.ready = !self.ready;
+        if !self.ready {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "later"));
+        }
+        let count = 1.min(self.left.len());
+        out[..count].copy_from_slice(&self.left[..count]);
+        self.left = &self.left[count..];
+        Ok(count)
+    }
+}
+
+#[test]
+fn resumes_after_a_read_error() {
+    let input = b"{\"key\":[12.5,\"a\\u0041b\",true]} ";
+    let mut parser = StreamParser::with_capacity(2, Sleepy { left: input, ready: true });
+    let mut out = String::new();
+    let mut waits = 0;
+    loop {
+        match parser.next_event() {
+            Ok(Some(event)) => show(&event, &mut out),
+            Ok(None) => break,
+            Err(StreamError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => waits += 1,
+            Err(error) => panic!("{}", error),
+        }
+    }
+    assert_eq!(out, "{k<key>[n<12.5>s<aAb>T]}");
+    assert_eq!(waits, input.len() + 1);
+}
+
+#[test]
+fn limits_the_buffer() {
+    let long = "[1,\"".to_string() + &"x".repeat(100) + "\"]";
+    let too_long = Some(Error { kind: ErrorKind::TooLong, offset: 3 });
+    for (limit, expected) in [(50, too_long), (102, None)] {
+        let mut stream = StreamParser::with_capacity(4, long.as_bytes()).with_max_buffer(limit);
+        let error = loop {
+            match stream.next_event() {
+                Ok(Some(_)) => {}
+                Ok(None) => break None,
+                Err(StreamError::Syntax(error)) => break Some(error),
+                Err(error) => panic!("{}", error),
+            }
+        };
+        assert_eq!(error, expected);
+
+        let mut push = PushParser::new().with_max_buffer(limit);
+        let mut error = None;
+        for byte in long.as_bytes() {
+            push.push(&[*byte]);
+            loop {
+                match push.next_event() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(found) => error = Some(found),
+                }
+            }
+        }
+        assert_eq!(error, expected);
+    }
+}
+
+#[test]
+fn reuses_a_writer_for_messages() {
+    let mut writer = Writer::new(Vec::new()).with_many_documents();
+    for id in 0..3 {
+        writer.begin_array().unwrap();
+        writer.u64(id).unwrap();
+        writer.end_array().unwrap();
+        writer.flush().unwrap();
+        assert_eq!(*writer.get_ref(), format!("[{}]\n", id).into_bytes());
+        writer.get_mut().clear();
+    }
+}
+
+/// A small fixed generator (xorshift64).
+fn random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+#[test]
+fn writes_numbers_like_std() {
+    let mut state = 0x9E37_79B9_7F4A_7C15;
+    let mut floats = vec![
+        0.001, 0.0009999, 0.000001, 0.1, 0.3, 1.0, 1.5, 100.0, 123.456789, 0.1234567, 999999999.0, 999999999.999999,
+        1000000000.0, 0.30000000000000004, 1e15, 1e16, 1e-5, 1e-7, 2.5, 4503599627.370497, 0.0, -0.0,
+    ];
+    for _ in 0..20000 {
+        let size = random(&mut state) % 1_000_000_000_000_000;
+        let places = [1e0, 1e1, 1e2, 1e3, 1e6, 1e7, 1e9][(random(&mut state) % 7) as usize];
+        let near = size as f64 / places;
+        floats.push(near);
+        // The neighbours of a short decimal need more digits.
+        floats.push(f64::from_bits(near.to_bits() + 1));
+        floats.push((size % 100000) as f64 / 100.0);
+        let any = f64::from_bits(random(&mut state));
+        if any.is_finite() {
+            floats.push(any);
+        }
+    }
+    for value in floats {
+        for value in [value, -value] {
+            let mut writer = Writer::new(Vec::new());
+            writer.f64(value).unwrap();
+            assert_eq!(writer.finish().unwrap(), format!("{:?}", value).into_bytes());
+        }
+    }
+
+    let mut power = 1u64;
+    for _ in 0..20 {
+        for value in [power - 1, power, power + 1, u64::MAX, random(&mut state)] {
+            let mut writer = Writer::new(Vec::new());
+            writer.u64(value).unwrap();
+            assert_eq!(writer.finish().unwrap(), format!("{}", value).into_bytes());
+            let mut writer = Writer::new(Vec::new());
+            writer.i64(value as i64).unwrap();
+            assert_eq!(writer.finish().unwrap(), format!("{}", value as i64).into_bytes());
+        }
+        power = power.wrapping_mul(10).max(1);
+    }
+}
+
+#[test]
+fn fills_its_room_exactly() {
+    // Text that escapes to six times its size, at every length near the sizes that the writer treats
+    // apart, compact and with deep indentation.
+    let lengths = (0..40).chain(1016..1033).chain(16376..16393);
+    for length in lengths {
+        for text in ["\u{1}".repeat(length), "x".repeat(length)] {
+            for spaces in [None, Some(0), Some(300)] {
+                let mut writer = Writer::new(Vec::new());
+                if let Some(spaces) = spaces {
+                    writer = writer.with_indent(spaces);
+                }
+                writer.begin_array().unwrap();
+                writer.begin_object().unwrap();
+                writer.key(&text).unwrap();
+                writer.string(&text).unwrap();
+                writer.end_object().unwrap();
+                writer.u64(u64::MAX).unwrap();
+                writer.f64(-1.7976931348623157e308).unwrap();
+                writer.end_array().unwrap();
+                let written = writer.finish().unwrap();
+
+                let mut again = Writer::new(Vec::new());
+                if let Some(spaces) = spaces {
+                    again = again.with_indent(spaces);
+                }
+                let mut same = 0;
+                for event in Parser::new(&written) {
+                    let event = event.unwrap();
+                    if let Event::Key(read) | Event::String(read) = event {
+                        same += read.equals(&text) as usize;
+                    }
+                    again.event(&event).unwrap();
+                }
+                assert_eq!(same, 2);
+                assert!(again.finish().unwrap() == written);
+            }
+        }
+    }
 }

@@ -20,6 +20,8 @@ pub enum ErrorKind {
     InvalidUtf8,
     /// More open containers than the parser's limit.
     TooDeep,
+    /// A token that doesn't fit in the parser's limit on its buffer.
+    TooLong,
 }
 
 /// A syntax error, and the byte offset at which it was found.
@@ -40,6 +42,7 @@ impl fmt::Display for Error {
             ErrorKind::ControlCharacter => "unescaped control character",
             ErrorKind::InvalidUtf8 => "invalid UTF-8",
             ErrorKind::TooDeep => "nested too deeply",
+            ErrorKind::TooLong => "token too long",
         };
         write!(f, "{} at byte {}", text, self.offset)
     }

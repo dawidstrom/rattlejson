@@ -4,6 +4,7 @@
 //! buffer's end it asks for more, and the caller tries again with the same bytes and some new ones.
 
 use crate::error::{Error, ErrorKind};
+use crate::stack::Stack;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -48,12 +49,10 @@ enum State {
 
 pub(crate) struct Machine {
     state: State,
-    /// Whether the innermost container is an object.
-    in_object: bool,
-    /// The same for each container around it.
-    outer: Vec<bool>,
-    depth: usize,
+    open: Stack,
     max_depth: usize,
+    /// Whether another document may follow the first.
+    many: bool,
     /// Whether the input is known to be UTF-8.
     trusted: bool,
     /// How far into an unfinished string the last step got, so that no byte is scanned twice.
@@ -69,10 +68,9 @@ impl Machine {
     pub fn new(trusted: bool) -> Machine {
         Machine {
             state: State::Value,
-            in_object: false,
-            outer: Vec::new(),
-            depth: 0,
+            open: Stack::new(),
             max_depth: usize::MAX,
+            many: false,
             trusted,
             scanned: 0,
             escaped: false,
@@ -84,8 +82,12 @@ impl Machine {
         self.max_depth = limit;
     }
 
+    pub fn allow_many(&mut self) {
+        self.many = true;
+    }
+
     pub fn depth(&self) -> usize {
-        self.depth
+        self.open.depth()
     }
 
     /// Finds the next token at or after `*position`, and moves `*position` past it.
@@ -93,16 +95,19 @@ impl Machine {
     /// `at_end` says that nothing follows the buffer. After `NeedMore`, the bytes before
     /// `*position` are no longer needed.
     pub fn step(&mut self, buffer: &[u8], position: &mut usize, at_end: bool) -> Result<Step, Error> {
+        // Locals, so that the loop doesn't go through memory.
+        let mut at = *position;
+        let mut state = self.state;
         loop {
-            let mut at = *position;
             while at < buffer.len() && is_space(buffer[at]) {
                 at += 1;
             }
-            *position = at;
             if at == buffer.len() {
+                *position = at;
+                self.state = state;
                 return if !at_end {
                     Ok(Step::NeedMore)
-                } else if self.state == State::Done {
+                } else if self.state == State::Done || self.between_documents() {
                     Ok(Step::End)
                 } else {
                     fail(ErrorKind::UnexpectedEnd, at)
@@ -110,74 +115,88 @@ impl Machine {
             }
 
             let byte = buffer[at];
-            match self.state {
+            match state {
                 State::Colon => {
                     if byte != b':' {
                         return fail(ErrorKind::UnexpectedByte, at);
                     }
-                    self.state = State::Value;
-                    *position = at + 1;
+                    state = State::Value;
+                    at += 1;
                 }
                 State::CommaOrEnd => {
                     if byte == b',' {
-                        self.state = if self.in_object { State::Key } else { State::Value };
-                        *position = at + 1;
+                        state = if self.open.in_object() { State::Key } else { State::Value };
+                        at += 1;
                     } else {
                         return self.close(byte, at, position);
                     }
                 }
                 State::Key | State::KeyOrEnd => {
                     if byte == b'"' {
+                        *position = at;
+                        self.state = state;
                         return self.string(buffer, position, at_end, Kind::Key);
                     }
-                    if self.state == State::KeyOrEnd {
+                    if state == State::KeyOrEnd {
                         return self.close(byte, at, position);
                     }
                     return fail(ErrorKind::UnexpectedByte, at);
                 }
                 State::Value | State::ValueOrEnd => {
+                    *position = at;
+                    self.state = state;
                     return match byte {
                         b'"' => self.string(buffer, position, at_end, Kind::String),
-                        b'{' => self.open(true, at, position),
-                        b'[' => self.open(false, at, position),
+                        b'{' => self.begin(true, at, position),
+                        b'[' => self.begin(false, at, position),
                         b'-' | b'0'..=b'9' => self.number(buffer, position, at_end),
                         b't' => self.word(buffer, position, at_end, b"true", Kind::True),
                         b'f' => self.word(buffer, position, at_end, b"false", Kind::False),
                         b'n' => self.word(buffer, position, at_end, b"null", Kind::Null),
-                        b']' if self.state == State::ValueOrEnd => self.close(byte, at, position),
+                        b']' if state == State::ValueOrEnd => self.close(byte, at, position),
                         _ => fail(ErrorKind::UnexpectedByte, at),
                     };
                 }
-                State::Done => return fail(ErrorKind::TrailingData, at),
+                State::Done => {
+                    if !self.many {
+                        return fail(ErrorKind::TrailingData, at);
+                    }
+                    state = State::Value;
+                }
             }
         }
     }
 
-    fn after_value(&mut self) {
-        self.state = if self.depth == 0 { State::Done } else { State::CommaOrEnd };
+    /// Whether the input may end before the next document has begun.
+    fn between_documents(&self) -> bool {
+        self.many && self.state == State::Value && self.open.depth() == 0
     }
 
-    fn open(&mut self, object: bool, at: usize, position: &mut usize) -> Result<Step, Error> {
-        if self.depth >= self.max_depth {
+    fn after_value(&mut self) {
+        self.state = if self.open.depth() == 0 { State::Done } else { State::CommaOrEnd };
+    }
+
+    #[inline(never)]
+    fn begin(&mut self, object: bool, at: usize, position: &mut usize) -> Result<Step, Error> {
+        if self.open.depth() >= self.max_depth {
             return fail(ErrorKind::TooDeep, at);
         }
-        self.outer.push(self.in_object);
-        self.in_object = object;
-        self.depth += 1;
+        self.open.push(object);
         self.state = if object { State::KeyOrEnd } else { State::ValueOrEnd };
         *position = at + 1;
         let kind = if object { Kind::BeginObject } else { Kind::BeginArray };
         Ok(Step::Token(Token { kind, start: at, end: at + 1, flag: false }))
     }
 
+    #[inline(never)]
     fn close(&mut self, byte: u8, at: usize, position: &mut usize) -> Result<Step, Error> {
-        let expected = if self.in_object { b'}' } else { b']' };
+        let object = self.open.in_object();
+        let expected = if object { b'}' } else { b']' };
         if byte != expected {
             return fail(ErrorKind::UnexpectedByte, at);
         }
-        let kind = if self.in_object { Kind::EndObject } else { Kind::EndArray };
-        self.in_object = self.outer.pop().unwrap_or(false);
-        self.depth -= 1;
+        let kind = if object { Kind::EndObject } else { Kind::EndArray };
+        self.open.pop();
         self.after_value();
         *position = at + 1;
         Ok(Step::Token(Token { kind, start: at, end: at + 1, flag: false }))
@@ -340,7 +359,7 @@ fn bad_number(buffer: &[u8], at: usize, at_end: bool) -> Result<Step, Error> {
 }
 
 fn is_space(byte: u8) -> bool {
-    byte == b' ' || byte == b'\n' || byte == b'\r' || byte == b'\t'
+    byte <= b' ' && (byte == b' ' || byte == b'\n' || byte == b'\r' || byte == b'\t')
 }
 
 fn digits(buffer: &[u8], from: usize) -> usize {
@@ -351,7 +370,7 @@ fn digits(buffer: &[u8], from: usize) -> usize {
     at
 }
 
-fn load(buffer: &[u8], at: usize) -> u64 {
+pub(crate) fn load(buffer: &[u8], at: usize) -> u64 {
     let bytes = &buffer[at..at + 8];
     u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
@@ -361,7 +380,7 @@ fn load(buffer: &[u8], at: usize) -> u64 {
 /// Sets the high bit of each byte that is a quote, a backslash or a control character.
 ///
 /// A borrow can also set it for a byte above the first match, so only the lowest one counts.
-fn stops(word: u64) -> u64 {
+pub(crate) fn stops(word: u64) -> u64 {
     let quote = word ^ (ONES * b'"' as u64);
     let slash = word ^ (ONES * b'\\' as u64);
     let quotes = quote.wrapping_sub(ONES) & !quote;

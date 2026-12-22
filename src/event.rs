@@ -1,5 +1,11 @@
 use crate::machine::{hex4, Kind, Token};
 
+/// The powers of ten that an `f64` holds exactly.
+const POWERS: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17,
+    1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
 /// One step of a walk through a document.
 #[derive(Clone, Copy, Debug)]
 pub enum Event<'a> {
@@ -110,6 +116,10 @@ impl<'a> Number<'a> {
         text(self.raw)
     }
 
+    pub(crate) fn raw(&self) -> &'a [u8] {
+        self.raw
+    }
+
     /// Whether it is written with no fraction or exponent.
     pub fn is_integer(&self) -> bool {
         self.integer
@@ -117,26 +127,92 @@ impl<'a> Number<'a> {
 
     /// Its value, if it is written as an integer and fits.
     pub fn as_i64(&self) -> Option<i64> {
-        if self.integer {
-            self.as_str().parse::<i64>().ok()
-        } else {
-            None
+        if !self.integer {
+            return None;
         }
+        // 18 digits always fit.
+        if self.raw.len() <= 18 {
+            let negative = self.raw[0] == b'-';
+            let size = whole(&self.raw[negative as usize..]) as i64;
+            return Some(if negative { -size } else { size });
+        }
+        self.as_str().parse::<i64>().ok()
     }
 
     /// Its value, if it is written as an integer and fits.
     pub fn as_u64(&self) -> Option<u64> {
-        if self.integer {
-            self.as_str().parse::<u64>().ok()
-        } else {
-            None
+        if !self.integer {
+            return None;
         }
+        // 19 digits always fit.
+        if self.raw.len() <= 19 && self.raw[0] != b'-' {
+            return Some(whole(self.raw));
+        }
+        self.as_str().parse::<u64>().ok()
     }
 
     /// The nearest `f64`. A number that is too large gives an infinity.
     pub fn as_f64(&self) -> f64 {
-        self.as_str().parse::<f64>().unwrap_or(f64::NAN)
+        match short_float(self.raw) {
+            Some(value) => value,
+            None => self.as_str().parse::<f64>().unwrap_or(f64::NAN),
+        }
     }
+}
+
+/// The value of at most 19 digits.
+fn whole(digits: &[u8]) -> u64 {
+    let mut value = 0u64;
+    for &byte in digits {
+        value = value * 10 + (byte - b'0') as u64;
+    }
+    value
+}
+
+/// A number's value, if one rounded operation on exact values gives it.
+///
+/// That holds when its digits, read as an integer, and the power of ten that scales them are both
+/// exact. The result is then the nearest `f64`, since the hardware rounds correctly.
+fn short_float(raw: &[u8]) -> Option<f64> {
+    // 19 digits always fit in a `u64`.
+    if raw.len() > 19 {
+        return None;
+    }
+    let negative = raw[0] == b'-';
+    let mut at = negative as usize;
+    let mut digits = 0u64;
+    let mut power = 0i32;
+    let mut fraction = false;
+    while at < raw.len() {
+        let byte = raw[at];
+        if byte >= b'0' && byte <= b'9' {
+            digits = digits * 10 + (byte - b'0') as u64;
+            power -= fraction as i32;
+        } else if byte == b'.' {
+            fraction = true;
+        } else {
+            power += short_exponent(&raw[at + 1..])?;
+            break;
+        }
+        at += 1;
+    }
+    if digits > 1 << 53 || power < -22 || power > 22 {
+        return None;
+    }
+    let digits = digits as f64;
+    let value = if power < 0 { digits / POWERS[-power as usize] } else { digits * POWERS[power as usize] };
+    Some(if negative { -value } else { value })
+}
+
+/// An exponent of at most three digits.
+fn short_exponent(raw: &[u8]) -> Option<i32> {
+    let signed = raw[0] == b'-' || raw[0] == b'+';
+    let digits = &raw[signed as usize..];
+    if digits.len() > 3 {
+        return None;
+    }
+    let size = whole(digits) as i32;
+    Some(if raw[0] == b'-' { -size } else { size })
 }
 
 /// The scanner has checked these bytes, so this can't fail.

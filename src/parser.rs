@@ -29,6 +29,15 @@ impl<'a> Parser<'a> {
         self
     }
 
+    /// Allows any number of documents, one after another, as in JSON Lines. The default is exactly one.
+    ///
+    /// Whitespace may separate them, but doesn't have to. An event that leaves `depth()` at 0 ends
+    /// its document.
+    pub fn with_many_documents(mut self) -> Parser<'a> {
+        self.machine.allow_many();
+        self
+    }
+
     /// How many containers are open.
     pub fn depth(&self) -> usize {
         self.machine.depth()
@@ -55,6 +64,18 @@ impl<'a> Parser<'a> {
                 Err(error)
             }
         }
+    }
+
+    /// Skips the next event and, if it opens a container, everything in that.
+    ///
+    /// After a key, this skips the key's value.
+    pub fn skip_value(&mut self) -> Result<(), Error> {
+        let depth = self.depth();
+        self.next_event()?;
+        if self.depth() > depth {
+            self.skip_container()?;
+        }
+        Ok(())
     }
 
     /// Skips the rest of the innermost open container, including its end.

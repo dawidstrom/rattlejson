@@ -1,11 +1,12 @@
 # rattlejson
 
-A fast, iterative JSON library for [Rattle](https://github.com/anthropics/rattle).
+A fast, iterative JSON library for [Rattle](https://github.com/anthropics/rattle), tuned for network traffic: small messages, and JSON that arrives in pieces.
 
 **Version 0.1.1.** Early work: the API may change. It compiles with Rattle, which proves it free of undefined behavior. See [Status](#status) for what that covers.
 
 - **Iterative.** You pull one event at a time. Nothing recurses, so deep nesting can't overflow the stack.
-- **Streaming.** `StreamParser` reads from any `Read` through one buffer, which grows only when a single token doesn't fit.
+- **Streaming.** `StreamParser` reads from any `Read`, and `PushParser` takes bytes as you receive them. Either holds one buffer, which grows only when a token doesn't fit.
+- **Made for connections.** One parser or writer can handle many documents, as in JSON Lines. Input may be cut anywhere, sockets may be non-blocking, and memory use can be limited.
 - **Lazy.** Strings and numbers are borrowed from the input, and decoded only when you ask.
 - **Strict.** It follows RFC 8259, checks UTF-8, and refuses unpaired surrogates. Errors carry a byte offset.
 - **No `unsafe`, and no dependencies** beyond Rattle's `std`.
@@ -49,50 +50,110 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### On a connection
+
+```rust
+use std::io::{Read, Write};
+use rattlejson::{Event, StreamParser, Writer};
+
+/// Answers each request, such as `{"id": 1, "method": "ping"}`, with `{"id":1,"ok":true}`.
+fn serve(input: impl Read, output: impl Write) -> Result<(), Box<dyn std::error::Error>> {
+    let mut parser = StreamParser::new(input)
+        .with_many_documents()
+        .with_max_depth(64)
+        .with_max_buffer(1 << 20);
+    let mut writer = Writer::new(output).with_many_documents();
+    let mut id = None;
+    let mut key_is_id = false;
+    while let Some(event) = parser.next_event()? {
+        match event {
+            Event::Key(key) => {
+                key_is_id = key.equals("id");
+                // Only the message's own id counts, and not one further in.
+                key_is_id &= parser.depth() == 1;
+            }
+            Event::Number(number) if key_is_id => {
+                id = number.as_u64();
+                key_is_id = false;
+            }
+            _ => key_is_id = false,
+        }
+        // Back at depth 0, a whole message has been read.
+        if parser.depth() == 0 {
+            writer.begin_object()?;
+            writer.key("id")?;
+            match id.take() {
+                Some(id) => writer.u64(id)?,
+                None => writer.null()?,
+            }
+            writer.key("ok")?;
+            writer.bool(true)?;
+            writer.end_object()?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+```
+
+- **Messages in frames,** as from a WebSocket: use a `Parser` for each. Creating one allocates nothing.
+- **A blocking or non-blocking reader:** use one `StreamParser`. After a read error such as `WouldBlock`, you can ask again, and nothing is lost.
+- **Async code or an event loop:** use one `PushParser`. Give it bytes with `push`, take events until `None`, and call `end` when the connection closes.
+- **Peers that you don't trust:** set `with_max_depth` and `with_max_buffer`. Without the second, a string that never ends uses up the memory. Neither limits a whole message, which can hold any number of small tokens.
+
+`Writer` gathers its output, so **call `flush` after each message, or `finish` at the end**.
+
 | Also useful | |
 |---|---|
+| `skip_value()` | Skips the next value, whatever it is. Call it after a key that you don't need. |
 | `skip_container()` | Skips the rest of the innermost open object or array |
-| `with_max_depth(n)` | Refuses deeper nesting. There is no limit by default, and each open container takes a byte. |
 | `Text::decode_into(&mut String)` | Reuses one buffer for many strings |
 | `Text::as_str()` | Borrows a string that has no escapes |
 | `Writer::event(&event)` | Copies an event, for filters that edit a document as it passes |
+| `Writer::with_indent(n)` | Indents the output |
+| `Writer::get_mut()` | Reaches the output, to empty a `Vec` between messages |
 
 Events follow the input as it is read, so a syntax error can come after events that you have already handled. Duplicate keys are all reported.
 
 ## Performance
 
-In MiB of JSON per second, best of 9 rounds, on one thread:
+**Small messages,** like calls to a service, 139 bytes on average. Each figure is the nanoseconds for one message:
 
-| Document (16 MiB) | Events | Stream | Decode | Copy |
+| | Rattle | rustc |
+|---|---:|---:|
+| Parse, with a new `Parser` for each message | 255 | 429 |
+| Parse, with one `StreamParser` that reads 1460 bytes at a time | 268 | 455 |
+| Parse, with one `PushParser` that is given 1460 bytes at a time | 288 | 346 |
+| Write from plain values, and flush | 264 | 225 |
+
+**Large documents** of 16 MiB, in MiB of JSON per second, with Rattle:
+
+| Document | Events | Stream | Decode | Copy |
 |---|---:|---:|---:|---:|
-| `records`: small objects | 583 | 499 | 247 | 160 |
-| `numbers`: coordinate pairs | 557 | 508 | 248 | 166 |
-| `strings`: long text, some escapes | 1640 | 1487 | 599 | 1310 |
-| `nested`: towers of 64 arrays | 183 | 149 | 135 | 36 |
+| `records`: small objects | 587 | 520 | 250 | 212 |
+| `numbers`: coordinate pairs | 609 | 527 | 318 | 248 |
+| `strings`: long text, some escapes | 1620 | 1418 | 576 | 1216 |
+| `nested`: towers of 64 arrays | 160 | 130 | 120 | 62 |
+
+And with rustc:
+
+| Document | Events | Stream | Decode | Copy |
+|---|---:|---:|---:|---:|
+| `records` | 280 | 283 | 198 | 167 |
+| `numbers` | 448 | 366 | 293 | 216 |
+| `strings` | 1370 | 1263 | 514 | 1073 |
+| `nested` | 101 | 55 | 98 | 47 |
 
 - **Events** walks a slice. **Stream** walks a reader with a 64 KiB buffer. **Decode** also decodes every string and converts every number to `f64`. **Copy** writes every event back out.
-- rattlejson 0.1.1, Rattle at commit `3237c14`, AMD Ryzen 7 1800X, Ubuntu in WSL2 on Windows 10, December 22, 2026.
-- The benchmark is built with `o3` and without proofs.
-- The documents are generated by [`bench/src/main.rs`](bench/src/main.rs) from a fixed seed. No other library was measured.
+- Best of 9 rounds, on one thread. rattlejson 0.1.1, Rattle at commit `3237c14`, AMD Ryzen 7 1800X, Ubuntu in WSL2 on Windows 10, December 22, 2026. The benchmark is built with `o3` and without proofs.
+- **The comparison isn't neutral.** The sources are in Rattle's Rust dialect, so rustc can compile them too, but they were tuned for Rattle's compiler. rustc is 1.99.0-nightly (2026-08-14) with link-time optimization and AVX2, as in [Checking without Rattle](#checking-without-rattle).
+- The input is generated by [`bench/src/main.rs`](bench/src/main.rs) from a fixed seed, and comes from memory, so no figure includes a network. No other library was measured.
 
 Run it with:
 
 ```sh
 bazel run //bench
 ```
-
-### The same source, compiled by rustc
-
-The sources are in Rattle's Rust dialect, so rustc can compile them too. On the same machine, with full link-time optimization and AVX2:
-
-| Document (16 MiB) | Events | Stream | Decode | Copy |
-|---|---:|---:|---:|---:|
-| `records` | 338 | 315 | 187 | 223 |
-| `numbers` | 356 | 376 | 188 | 201 |
-| `strings` | 1474 | 1329 | 541 | 1329 |
-| `nested` | 103 | 56 | 101 | 83 |
-
-Rattle's code reads faster, and rustc's writes as fast or faster. This compares two compilers on one program that was not tuned for either. [Checking without Rattle](#checking-without-rattle) has the flags, for rustc 1.99.0-nightly (2026-08-14).
 
 ## Building
 
@@ -101,6 +162,9 @@ Rattle runs only on x86-64 Linux, and has to be [built from source](https://gith
 ```sh
 bazel build //:rattlejson       # compile and prove, with Rattle's library the first time
 bazel test //:rattlejson_test   # run the tests
+
+# Compare with Python's json module on random and damaged documents.
+bazel build //fuzz && python3 fuzz/compare.py bazel-bin/fuzz/fuzz
 ```
 
 ### Checking without Rattle
@@ -127,12 +191,17 @@ build/bench
 |---|---|
 | Compiles with Rattle | Yes |
 | Tests | Pass under Rattle and rustc, with the input cut up at many read and buffer sizes |
+| Fuzzing | 350,000 documents, most of them damaged, gave the same results as Python's `json` |
 | Safety proof | Passes: no undefined behavior, in the library or its tests |
 | Correctness contracts | None. The crate is in the Rust dialect's `.rs` files, which can't state them. |
 
 The proof doesn't say that the parser is correct, that it never panics or that it ends. Only the tests speak to that. It also trusts parts of Rattle, such as the translation of the Rust dialect, as [Rattle's threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) describes.
 
 Rattle itself is an unmaintained research preview that isn't security audited, and its authors advise against production use. That applies here too.
+
+## Contributing
+
+[AGENTS.md](AGENTS.md) describes the layout, the checks and the rules, for people and coding agents alike.
 
 ## License
 
