@@ -938,3 +938,57 @@ fn refuses_misplaced_calls_after_the_first_value() {
     }
     assert_eq!(writer.finish().unwrap(), b"[1,{\"a\":null}]");
 }
+
+#[test]
+fn reads_any_byte_in_a_short_string() {
+    for size in [1, 7, 15, 16, 17, 31, 33] {
+        for at in 0..size {
+            for byte in 0..=255u8 {
+                if byte == b'\\' && at == size - 1 {
+                    // This escapes the closing quote.
+                    continue;
+                }
+                let mut text = vec![b'x'; size];
+                text[at] = byte;
+                let mut input = b"[\"".to_vec();
+                input.extend_from_slice(&text);
+                input.extend_from_slice(b"\",1]");
+                // Only one kind of byte may be here by itself, but a quote ends the string early.
+                let good = byte >= 0x20 && byte < 0x80 && byte != b'"' && byte != b'\\';
+                let mut parser = Parser::new(&input);
+                parser.next_event().unwrap();
+                match parser.next_event() {
+                    Ok(Some(Event::String(read))) => {
+                        assert_eq!(read.raw(), if good { &text[..] } else { &text[..at] });
+                        assert!(good || byte == b'"');
+                    }
+                    Err(error) => {
+                        assert!(!good && byte != b'"');
+                        let kind = match byte {
+                            b'\\' => ErrorKind::InvalidEscape,
+                            0..=0x1F => ErrorKind::ControlCharacter,
+                            _ => ErrorKind::InvalidUtf8,
+                        };
+                        assert_eq!((error.kind, error.offset), (kind, 2 + at));
+                    }
+                    _ => panic!("no string at {} of {}", at, size),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn skips_whitespace_of_every_length() {
+    for length in 0..40 {
+        for odd in ["", "\n", "\t", "\r", "\r\n\t"] {
+            let space = " ".repeat(length / 2) + odd + &" ".repeat(length - length / 2);
+            let input = format!("{0}[{0}1{0},{0}{{{0}\"k\"{0}:{0}null{0}}}{0}]{0}", space);
+            let (events, error) = check(input.as_bytes());
+            assert_eq!((events, error), check(b"[1,{\"k\":null}]"));
+            // Other control characters aren't whitespace.
+            let bad = format!("[{}\u{b}1]", space);
+            refuses(bad.as_bytes(), ErrorKind::UnexpectedByte, 1 + space.len());
+        }
+    }
+}

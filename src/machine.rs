@@ -5,7 +5,7 @@
 
 use crate::error::{Error, ErrorKind};
 use crate::stack::Stack;
-use crate::vector::{digit_mask, skip_text, DIGITS, WIDTH};
+use crate::vector::{digit_mask, last_digit_mask, short_text, skip_text, DIGITS, HALF, WIDTH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -100,8 +100,8 @@ impl Machine {
         let mut at = *position;
         let mut state = self.state;
         loop {
-            while at < buffer.len() && is_space(buffer[at]) {
-                at += 1;
+            if at < buffer.len() && buffer[at] <= b' ' {
+                at = skip_space(buffer, at);
             }
             if at == buffer.len() {
                 *position = at;
@@ -243,9 +243,21 @@ impl Machine {
         Ok(Step::Token(Token { kind, start, end: start + i, flag: false }))
     }
 
+    #[inline(always)]
     fn number(&mut self, buffer: &[u8], position: &mut usize, at_end: bool) -> Result<Step, Error> {
         let start = *position;
         if let Some((size, integer)) = plain_number(buffer, start) {
+            self.after_value(buffer, start + size, position);
+            return Ok(Step::Token(Token { kind: Kind::Number, start, end: start + size, flag: integer }));
+        }
+        self.long_number(buffer, position, at_end)
+    }
+
+    /// Any number, a byte at a time.
+    #[inline(never)]
+    fn long_number(&mut self, buffer: &[u8], position: &mut usize, at_end: bool) -> Result<Step, Error> {
+        let start = *position;
+        if let Some((size, integer)) = last_number(buffer, start) {
             self.after_value(buffer, start + size, position);
             return Ok(Step::Token(Token { kind: Kind::Number, start, end: start + size, flag: integer }));
         }
@@ -289,7 +301,36 @@ impl Machine {
         Ok(Step::Token(Token { kind: Kind::Number, start, end: at, flag: integer }))
     }
 
+    /// A string. Most are short and plain, and their end is found with one look.
+    #[inline(always)]
     fn string(
+        &mut self,
+        buffer: &[u8],
+        position: &mut usize,
+        at_end: bool,
+        kind: Kind,
+    ) -> Result<Step, Error> {
+        let start = *position + 1;
+        if buffer.len() - start >= HALF {
+            let size = short_text(buffer, start);
+            if size < HALF {
+                // An earlier step may have been cut off inside this string.
+                self.scanned = 0;
+                let end = start + size;
+                if kind == Kind::Key {
+                    self.after_key(buffer, end + 1, position);
+                } else {
+                    self.after_value(buffer, end + 1, position);
+                }
+                return Ok(Step::Token(Token { kind, start, end, flag: false }));
+            }
+        }
+        self.long_string(buffer, position, at_end, kind)
+    }
+
+    /// Any string.
+    #[inline(never)]
+    fn long_string(
         &mut self,
         buffer: &[u8],
         position: &mut usize,
@@ -301,6 +342,12 @@ impl Machine {
         let mut escaped = self.escaped;
         let mut non_ascii = self.non_ascii;
         let length = buffer.len();
+        // Most strings that come here are long.
+        if length - at >= WIDTH {
+            let (end, high) = skip_text(buffer, at);
+            at = end;
+            non_ascii |= high;
+        }
         loop {
             // Skip eight bytes at a time while none of them needs a closer look, and then whole blocks.
             while length - at >= 8 {
@@ -403,15 +450,30 @@ fn plain_number(buffer: &[u8], start: usize) -> Option<(usize, bool)> {
     if buffer.len() - start < DIGITS {
         return None;
     }
+    measure(buffer, start, digit_mask(buffer, start), DIGITS)
+}
+
+/// The same near the end of the buffer, where the last number of a message is.
+#[inline(always)]
+fn last_number(buffer: &[u8], start: usize) -> Option<(usize, bool)> {
+    if buffer.len() < DIGITS || buffer.len() - start >= DIGITS {
+        return None;
+    }
+    measure(buffer, start, last_digit_mask(buffer, start), buffer.len() - start)
+}
+
+/// The same, given which of the next `limit` bytes are digits.
+#[inline(always)]
+fn measure(buffer: &[u8], start: usize, digits: u64, limit: usize) -> Option<(usize, bool)> {
     // The bits past the block count as other bytes, so every run ends inside a `u64`.
-    let others = !digit_mask(buffer, start);
+    let others = !digits;
     let whole = (buffer[start] == b'-') as usize;
     let count = (others >> whole).trailing_zeros() as usize;
     if count == 0 || (count > 1 && buffer[start + whole] == b'0') {
         return None;
     }
     let mut end = whole + count;
-    if end >= DIGITS {
+    if end >= limit {
         return None;
     }
     let mut integer = true;
@@ -419,7 +481,7 @@ fn plain_number(buffer: &[u8], start: usize) -> Option<(usize, bool)> {
         integer = false;
         let count = (others >> (end + 1)).trailing_zeros() as usize;
         end += 1 + count;
-        if count == 0 || end >= DIGITS {
+        if count == 0 || end >= limit {
             return None;
         }
     }
@@ -427,6 +489,25 @@ fn plain_number(buffer: &[u8], start: usize) -> Option<(usize, bool)> {
         return None;
     }
     Some((end, integer))
+}
+
+/// Moves past whitespace. Out of the way, since compact JSON has none.
+#[inline(never)]
+fn skip_space(buffer: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < buffer.len() && is_space(buffer[at]) {
+        at += 1;
+        // Indentation is a run of spaces.
+        while buffer.len() - at >= 8 {
+            let others = load(buffer, at) ^ (ONES * b' ' as u64);
+            if others != 0 {
+                at += (others.trailing_zeros() / 8) as usize;
+                break;
+            }
+            at += 8;
+        }
+    }
+    at
 }
 
 fn is_space(byte: u8) -> bool {

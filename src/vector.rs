@@ -8,8 +8,11 @@ use std::simd::prelude::*;
 /// How many bytes of text are looked at together.
 pub(crate) const WIDTH: usize = 32;
 
+/// The same for short text.
+pub(crate) const HALF: usize = 16;
+
 type Block = Simd<u8, WIDTH>;
-type Half = Simd<u8, 16>;
+type Half = Simd<u8, HALF>;
 
 /// Skips whole blocks of text, up to the first quote, backslash or control character. Gives the place
 /// where it stopped, and whether it skipped bytes that aren't ASCII.
@@ -86,4 +89,25 @@ pub(crate) const DIGITS: usize = 16;
 pub(crate) fn digit_mask(bytes: &[u8], at: usize) -> u64 {
     let block = Simd::<u8, DIGITS>::from_slice(&bytes[at..at + DIGITS]);
     (block - Simd::splat(b'0')).simd_le(Simd::splat(9)).to_bitmask()
+}
+
+/// The size of the text at `at`, if it is ASCII, has no escapes, and ends within `HALF` bytes.
+/// Otherwise `HALF`.
+#[inline(always)]
+pub(crate) fn short_text(bytes: &[u8], at: usize) -> usize {
+    let block = Half::from_slice(&bytes[at..at + HALF]);
+    let quotes = block.simd_eq(Half::splat(b'"')).to_bitmask();
+    // Control characters wrap around, and end up above the ASCII ones as well.
+    let others = block.simd_eq(Half::splat(b'\\')) | (block - Half::splat(0x20)).simd_ge(Half::splat(0x60));
+    if quotes == 0 || others.to_bitmask() & quotes.wrapping_sub(1) & !quotes != 0 {
+        return HALF;
+    }
+    quotes.trailing_zeros() as usize
+}
+
+/// The same as `digit_mask` for the last bytes, of which there are at most `DIGITS`. Bits past them
+/// are 0.
+pub(crate) fn last_digit_mask(bytes: &[u8], at: usize) -> u64 {
+    let start = bytes.len() - DIGITS;
+    digit_mask(bytes, start) >> (at - start)
 }

@@ -117,36 +117,36 @@ Events follow the input as it is read, so a syntax error can come after events t
 
 ## Performance
 
-**simdjson is faster at almost everything.** [simdjson](https://github.com/simdjson/simdjson) is a C++ library that first classifies the whole input, 64 bytes at a time, with SIMD instructions. rattlejson uses SIMD for long strings and for numbers, but still finds one token after another, which limits it on small messages.
+**simdjson is faster at almost everything.** [simdjson](https://github.com/simdjson/simdjson) is a C++ library that first classifies the whole input, 64 bytes at a time, with SIMD instructions. rattlejson uses SIMD for strings and numbers, but still finds one token after another, which limits it on small messages.
 
 **Small messages,** like calls to a service, 139 bytes on average. Each figure is the nanoseconds for one message, so lower is better:
 
 | | rattlejson | with rustc | simdjson |
 |---|---:|---:|---:|
-| Parse each message by itself | 295 | 395 | **169** |
-| The same, and decode every string and number | 527 | 716 | **321** |
-| Parse a whole connection: `StreamParser`, `iterate_many` | 320 | 468 | **129** |
-| Parse segments of 1460 bytes as they come: `PushParser`, a buffer split at newlines | 313 | 347 | **198** |
-| Write from plain values: `Writer`, `string_builder` | 155 | 121 | **73** |
+| Parse each message by itself | 206 | 327 | **169** |
+| The same, and decode every string and number | 411 | 611 | **315** |
+| Parse a whole connection: `StreamParser`, `iterate_many` | 227 | 411 | **130** |
+| Parse segments of 1460 bytes as they come: `PushParser`, a buffer split at newlines | 224 | 258 | **197** |
+| Write from plain values: `Writer`, `string_builder` | 148 | 121 | **72** |
 
 **Large documents** of 16 MiB, in MiB of JSON per second, so higher is better:
 
 | Document | | rattlejson | with rustc | simdjson On-Demand | simdjson DOM |
 |---|---|---:|---:|---:|---:|
-| `records`: small objects | Events | 532 | 329 | **931** | |
-| | Decode | 285 | 187 | 473 | **608** |
-| | Copy | 269 | 196 | | **342** |
-| `numbers`: coordinate pairs | Events | 814 | 400 | **919** | |
-| | Decode | 425 | 358 | 453 | **515** |
-| | Copy | **428** | 299 | | 255 |
-| `strings`: long text, some escapes | Events | 1707 | 1531 | **2512** | |
-| | Decode | 719 | 662 | **1732** | 1573 |
-| | Copy | **1304** | 1145 | | 749 |
-| `nested`: towers of 64 arrays | Events | **148** | 91 | 96 | |
-| | Decode | 114 | 88 | 88 | **146** |
-| | Copy | 71 | 47 | | **116** |
+| `records`: small objects | Events | 741 | 363 | **935** | |
+| | Decode | 344 | 218 | 470 | **627** |
+| | Copy | 334 | 252 | | **346** |
+| `numbers`: coordinate pairs | Events | 809 | 410 | **916** | |
+| | Decode | 450 | 347 | 456 | **521** |
+| | Copy | **416** | 276 | | 256 |
+| `strings`: long text, some escapes | Events | 1749 | 1484 | **2441** | |
+| | Decode | 718 | 662 | **1744** | 1577 |
+| | Copy | **1308** | 1147 | | 774 |
+| `nested`: towers of 64 arrays | Events | **164** | 85 | 97 | |
+| | Decode | 134 | 82 | 87 | **146** |
+| | Copy | 74 | 43 | | **116** |
 
-`StreamParser` with a 64 KiB buffer reaches 462, 688, 1470 and 119 MiB/s on the four documents.
+`StreamParser` with a 64 KiB buffer reaches 616, 698, 1531 and 133 MiB/s on the four documents.
 
 **Events** visits every value. **Decode** also decodes every string and converts every number to `f64`. **Copy** parses the document and writes it out again.
 
