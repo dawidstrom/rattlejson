@@ -9,6 +9,7 @@ use std::simd::prelude::*;
 pub(crate) const WIDTH: usize = 32;
 
 type Block = Simd<u8, WIDTH>;
+type Half = Simd<u8, 16>;
 
 /// Skips whole blocks of text, up to the first quote, backslash or control character. Gives the place
 /// where it stopped, and whether it skipped bytes that aren't ASCII.
@@ -30,21 +31,42 @@ pub(crate) fn skip_text(bytes: &[u8], from: usize) -> (usize, bool) {
     (at, non_ascii)
 }
 
-/// Copies whole blocks of text, up to the first byte that needs an escape, and says how many bytes
-/// that was. It may store a block of which only the first bytes count.
+/// Copies at least `WIDTH` bytes of text, up to the first byte that needs an escape, and says how many
+/// bytes that was. It may store a block of which only the first bytes count.
 #[inline(never)]
 pub(crate) fn copy_text(from: &[u8], to: &mut [u8]) -> usize {
+    let last = from.len() - WIDTH;
     let mut at = 0;
-    while from.len() - at >= WIDTH {
+    loop {
         let block = Block::from_slice(&from[at..at + WIDTH]);
         block.copy_to_slice(&mut to[at..at + WIDTH]);
         let stops = stops(block);
         if stops != 0 {
             return at + stops.trailing_zeros() as usize;
         }
-        at += WIDTH;
+        if at == last {
+            return from.len();
+        }
+        // The last block may overlap the one before.
+        at = (at + WIDTH).min(last);
     }
-    at
+}
+
+/// Copies 16 to 32 bytes of text, and says whether none of them needs an escape.
+#[inline(always)]
+pub(crate) fn copy_ends(from: &[u8], to: &mut [u8]) -> bool {
+    // The two halves may overlap.
+    let end = from.len() - 16;
+    let first = Half::from_slice(&from[..16]);
+    let last = Half::from_slice(&from[end..end + 16]);
+    first.copy_to_slice(&mut to[..16]);
+    last.copy_to_slice(&mut to[end..end + 16]);
+    let quote = Half::splat(b'"');
+    let slash = Half::splat(b'\\');
+    let control = Half::splat(0x20);
+    let stops = first.simd_eq(quote) | first.simd_eq(slash) | first.simd_lt(control)
+        | last.simd_eq(quote) | last.simd_eq(slash) | last.simd_lt(control);
+    stops.to_bitmask() == 0
 }
 
 /// One bit for each quote, backslash or control character.

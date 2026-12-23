@@ -123,30 +123,30 @@ Events follow the input as it is read, so a syntax error can come after events t
 
 | | rattlejson | with rustc | simdjson |
 |---|---:|---:|---:|
-| Parse each message by itself | 289 | 388 | **170** |
-| The same, and decode every string and number | 527 | 704 | **318** |
-| Parse a whole connection: `StreamParser`, `iterate_many` | 303 | 470 | **130** |
-| Parse segments of 1460 bytes as they come: `PushParser`, a buffer split at newlines | 296 | 342 | **197** |
-| Write from plain values: `Writer`, `string_builder` | 232 | 212 | **72** |
+| Parse each message by itself | 295 | 395 | **169** |
+| The same, and decode every string and number | 527 | 716 | **321** |
+| Parse a whole connection: `StreamParser`, `iterate_many` | 320 | 468 | **129** |
+| Parse segments of 1460 bytes as they come: `PushParser`, a buffer split at newlines | 313 | 347 | **198** |
+| Write from plain values: `Writer`, `string_builder` | 155 | 121 | **73** |
 
 **Large documents** of 16 MiB, in MiB of JSON per second, so higher is better:
 
 | Document | | rattlejson | with rustc | simdjson On-Demand | simdjson DOM |
 |---|---|---:|---:|---:|---:|
-| `records`: small objects | Events | 530 | 328 | **912** | |
-| | Decode | 283 | 190 | 470 | **633** |
-| | Copy | 221 | 180 | | **346** |
-| `numbers`: coordinate pairs | Events | 813 | 419 | **926** | |
-| | Decode | 422 | 359 | 457 | **516** |
-| | Copy | **339** | 244 | | 257 |
-| `strings`: long text, some escapes | Events | 1730 | 1424 | **2458** | |
-| | Decode | 720 | 660 | **1704** | 1514 |
-| | Copy | **1280** | 1118 | | 786 |
-| `nested`: towers of 64 arrays | Events | **149** | 91 | 97 | |
-| | Decode | 117 | 88 | 86 | **149** |
-| | Copy | 54 | 43 | | **119** |
+| `records`: small objects | Events | 532 | 329 | **931** | |
+| | Decode | 285 | 187 | 473 | **608** |
+| | Copy | 269 | 196 | | **342** |
+| `numbers`: coordinate pairs | Events | 814 | 400 | **919** | |
+| | Decode | 425 | 358 | 453 | **515** |
+| | Copy | **428** | 299 | | 255 |
+| `strings`: long text, some escapes | Events | 1707 | 1531 | **2512** | |
+| | Decode | 719 | 662 | **1732** | 1573 |
+| | Copy | **1304** | 1145 | | 749 |
+| `nested`: towers of 64 arrays | Events | **148** | 91 | 96 | |
+| | Decode | 114 | 88 | 88 | **146** |
+| | Copy | 71 | 47 | | **116** |
 
-`StreamParser` with a 64 KiB buffer reaches 466, 677, 1504 and 119 MiB/s on the four documents.
+`StreamParser` with a 64 KiB buffer reaches 462, 688, 1470 and 119 MiB/s on the four documents.
 
 **Events** visits every value. **Decode** also decodes every string and converts every number to `f64`. **Copy** parses the document and writes it out again.
 
@@ -160,7 +160,7 @@ The two libraries don't do quite the same work:
 
 How it was measured:
 
-- Median of three runs, each the best of 9 rounds, on one thread. AMD Ryzen 7 1800X, Ubuntu in WSL2 on Windows 10, December 22, 2026. Newer processors run AVX2 code at twice the width, which may favor simdjson more.
+- Median of three runs, each the best of 9 rounds, on one thread. AMD Ryzen 7 1800X, Ubuntu in WSL2 on Windows 10, December 23, 2026. Newer processors run AVX2 code at twice the width, which may favor simdjson more.
 - rattlejson 0.1.1, Rattle at commit `3237c14`, with `o3` and without proofs. simdjson 5.5.0, with GCC 15.2, `-O3 -march=native`.
 - **The rustc column isn't neutral.** The sources are in Rattle's Rust dialect, so rustc can compile them too, but they were tuned for Rattle's compiler. rustc is 1.99.0-nightly (2026-08-14) with link-time optimization and AVX2, as in [Checking without Rattle](#checking-without-rattle).
 - **Rattle's figures depend on the program around the parser.** Adding a function to the benchmark once changed `numbers` by 20%, with the same library.
@@ -214,7 +214,7 @@ build/bench
 |---|---|
 | Compiles with Rattle | Yes |
 | Tests | Pass under Rattle and rustc, with the input cut up at many read and buffer sizes |
-| Fuzzing | 650,000 documents, half of them damaged, gave the same results as Python's `json` |
+| Fuzzing | 300,000 documents, half of them damaged, gave the same results as Python's `json` |
 | Safety proof | Passes: no undefined behavior, in the library or its tests |
 | Correctness contracts | None. The crate is in the Rust dialect's `.rs` files, which can't state them. |
 

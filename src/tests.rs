@@ -663,8 +663,15 @@ fn writes_numbers_like_std() {
     for value in floats {
         for value in [value, -value] {
             let mut writer = Writer::new(Vec::new());
+            // The first value of a document takes another path than the rest.
+            writer.begin_array().unwrap();
             writer.f64(value).unwrap();
-            assert_eq!(writer.finish().unwrap(), format!("{:?}", value).into_bytes());
+            writer.f64(value).unwrap();
+            writer.end_array().unwrap();
+            assert_eq!(writer.finish().unwrap(), format!("[{:?},{:?}]", value, value).into_bytes());
+            let mut alone = Writer::new(Vec::new());
+            alone.f64(value).unwrap();
+            assert_eq!(alone.finish().unwrap(), format!("{:?}", value).into_bytes());
         }
     }
 
@@ -798,4 +805,136 @@ fn writes_integers_of_every_length() {
             None => break,
         }
     }
+}
+
+#[test]
+fn writes_short_text_of_every_length() {
+    // With nothing to escape, and with each kind of escape at every place.
+    let stops = [("", ""), ("\"", "\\\""), ("\\", "\\\\"), ("\n", "\\n"), ("\u{1f}", "\\u001f"), ("\u{e9}", "\u{e9}")];
+    for length in 0..70 {
+        for (stop, escaped) in stops {
+            for place in 0..length + 1 {
+                let start = "a!#[]~ ".repeat(10)[..place].to_string();
+                let end = "z".repeat(length - place);
+                let text = format!("{}{}{}", start, stop, end);
+                let right = format!("{}{}{}", start, escaped, end);
+                let mut writer = Writer::new(Vec::new());
+                writer.begin_array().unwrap();
+                writer.string(&text).unwrap();
+                writer.string(&text).unwrap();
+                writer.begin_object().unwrap();
+                writer.key(&text).unwrap();
+                writer.string(&text).unwrap();
+                writer.key(&text).unwrap();
+                writer.null().unwrap();
+                writer.end_object().unwrap();
+                writer.end_array().unwrap();
+                let written = writer.finish().unwrap();
+                let whole = format!("[\"{0}\",\"{0}\",{{\"{0}\":\"{0}\",\"{0}\":null}}]", right);
+                assert_eq!(written, whole.into_bytes());
+
+                let mut again = Writer::new(Vec::new());
+                for event in Parser::new(&written) {
+                    again.event(&event.unwrap()).unwrap();
+                }
+                assert_eq!(again.finish().unwrap(), written);
+                if stop.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Takes note of the largest piece that it is given.
+struct Largest {
+    all: Vec<u8>,
+    piece: usize,
+}
+
+impl io::Write for Largest {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.piece = self.piece.max(bytes.len());
+        self.all.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn passes_on_a_full_buffer() {
+    // Each start moves the values by a byte, so that every kind of them meets the end of the buffer.
+    for start in 0..40 {
+        let mut writer = Writer::new(Largest { all: Vec::new(), piece: 0 });
+        let mut right = String::from("[");
+        writer.begin_array().unwrap();
+        let first = "x".repeat(start);
+        writer.string(&first).unwrap();
+        right.push_str(&format!("\"{}\"", first));
+        for i in 0..2000i64 {
+            writer.begin_object().unwrap();
+            writer.key("k").unwrap();
+            writer.i64(-i).unwrap();
+            writer.key("a longer key").unwrap();
+            writer.f64(i as f64 + 0.5).unwrap();
+            writer.end_object().unwrap();
+            writer.begin_array().unwrap();
+            writer.end_array().unwrap();
+            writer.bool(i % 2 == 0).unwrap();
+            writer.u64(u64::MAX).unwrap();
+            right.push_str(&format!(
+                ",{{\"k\":{},\"a longer key\":{}.5}},[],{},18446744073709551615",
+                -i,
+                i,
+                i % 2 == 0,
+            ));
+        }
+        writer.end_array().unwrap();
+        right.push(']');
+        let out = writer.finish().unwrap();
+        assert!(out.all == right.into_bytes());
+        assert!(out.piece < 17 * 1024);
+    }
+}
+
+#[test]
+fn refuses_misplaced_calls_after_the_first_value() {
+    type Call = fn(&mut Writer<Vec<u8>>) -> io::Result<()>;
+    let values: [Call; 8] = [
+        |w| w.string("a"),
+        |w| w.i64(-1),
+        |w| w.u64(1),
+        |w| w.f64(1.5),
+        |w| w.bool(true),
+        |w| w.null(),
+        |w| w.begin_array(),
+        |w| w.begin_object(),
+    ];
+    let mut writer = Writer::new(Vec::new());
+    writer.begin_array().unwrap();
+    writer.u64(1).unwrap();
+    assert!(writer.key("a").is_err());
+    assert!(writer.end_object().is_err());
+    assert!(writer.f64(f64::NAN).is_err());
+    assert!(writer.f64(f64::INFINITY).is_err());
+    writer.begin_object().unwrap();
+    for value in values {
+        assert!(value(&mut writer).is_err());
+    }
+    writer.key("a").unwrap();
+    assert!(writer.key("b").is_err());
+    assert!(writer.end_object().is_err());
+    writer.null().unwrap();
+    for value in values {
+        assert!(value(&mut writer).is_err());
+    }
+    writer.end_object().unwrap();
+    writer.end_array().unwrap();
+    for value in values {
+        assert!(value(&mut writer).is_err());
+    }
+    assert_eq!(writer.finish().unwrap(), b"[1,{\"a\":null}]");
 }

@@ -50,7 +50,7 @@ fn main() {
         if !a_ok { o.extend_from_slice(b"!\n"); continue; }
         let a = a.finish().unwrap();
         assert!(a == b.finish().unwrap() && a == c.finish().unwrap());
-        // Then as two documents in one stream, and indented.
+        // Then as two documents in one stream, and from plain values, compact or indented.
         let mut twice = d.to_vec();
         twice.push(b'\n');
         twice.extend_from_slice(d);
@@ -58,7 +58,8 @@ fn main() {
         for e in Parser::new(&twice).with_many_documents() { w.event(&e.unwrap()).unwrap(); }
         let lines = w.finish().unwrap();
         assert!(lines.len() == 2 * a.len() + 2 && lines[..a.len()] == a[..] && lines[a.len() + 1..lines.len() - 1] == a[..]);
-        let mut w = Writer::new(Vec::new()).with_indent(round % 4);
+        let mut w = Writer::new(Vec::new());
+        if round % 4 > 1 { w = w.with_indent(round % 4 - 2); }
         for e in Parser::new(d) { typed(&mut w, &e.unwrap()); }
         let pretty = w.finish().unwrap();
         let mut w = Writer::new(Vec::new());
