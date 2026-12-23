@@ -97,8 +97,8 @@ pub(crate) fn digit_mask(bytes: &[u8], at: usize) -> u64 {
 pub(crate) fn short_text(bytes: &[u8], at: usize) -> usize {
     let block = Half::from_slice(&bytes[at..at + HALF]);
     let quotes = block.simd_eq(Half::splat(b'"')).to_bitmask();
-    // Control characters wrap around, and end up above the ASCII ones as well.
-    let others = block.simd_eq(Half::splat(b'\\')) | (block - Half::splat(0x20)).simd_ge(Half::splat(0x60));
+    // As signed numbers, bytes that aren't ASCII are below the control characters.
+    let others = block.simd_eq(Half::splat(b'\\')) | block.cast::<i8>().simd_lt(Simd::splat(0x20));
     if quotes == 0 || others.to_bitmask() & quotes.wrapping_sub(1) & !quotes != 0 {
         return HALF;
     }

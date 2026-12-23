@@ -2,7 +2,7 @@ use std::io::{ErrorKind as IoErrorKind, Read};
 
 use crate::error::{Error, ErrorKind, StreamError};
 use crate::event::{to_event, Event};
-use crate::machine::{Machine, Step, Token};
+use crate::machine::{Kind, Machine, Placed, Step, BATCH, MARGIN};
 
 const DEFAULT_CAPACITY: usize = 64 * 1024;
 
@@ -22,6 +22,11 @@ pub struct StreamParser<R: Read> {
     at_end: bool,
     machine: Machine,
     finished: bool,
+    /// Tokens found ahead of time, the next one to give, and how many there are. The buffer stays as
+    /// it is until the last one is taken.
+    tokens: Box<[Placed; BATCH]>,
+    next: usize,
+    count: usize,
 }
 
 impl<R: Read> StreamParser<R> {
@@ -41,6 +46,9 @@ impl<R: Read> StreamParser<R> {
             at_end: false,
             machine: Machine::new(false),
             finished: false,
+            tokens: Box::new([Placed::NONE; BATCH]),
+            next: 0,
+            count: 0,
         }
     }
 
@@ -70,12 +78,22 @@ impl<R: Read> StreamParser<R> {
 
     /// How many containers are open.
     pub fn depth(&self) -> usize {
-        self.machine.depth()
+        if self.next > 0 {
+            self.tokens[self.next - 1].depth
+        } else {
+            self.machine.depth()
+        }
     }
 
-    /// How many bytes have been consumed. This may include a comma or colon after the last event.
+    /// How many bytes have been consumed. This may include whitespace, a comma or a colon after the
+    /// last event.
     pub fn offset(&self) -> usize {
-        self.dropped + self.position
+        if self.next > 0 {
+            let last = self.tokens[self.next - 1].token;
+            self.dropped + last.end + (last.kind == Kind::Key || last.kind == Kind::String) as usize
+        } else {
+            self.dropped + self.position
+        }
     }
 
     /// The next event, or `None` after the end of the document or an error.
@@ -83,10 +101,12 @@ impl<R: Read> StreamParser<R> {
     /// It reads only when the buffer has no whole token left. If the reader fails, nothing is lost,
     /// and you can ask again. So a non-blocking socket works: on `WouldBlock`, wait and retry.
     pub fn next_event(&mut self) -> Result<Option<Event<'_>>, StreamError> {
-        match self.advance()? {
-            Some(token) => Ok(Some(to_event(&self.buffer, token))),
-            None => Ok(None),
+        if self.next == self.count && !self.refill()? {
+            return Ok(None);
         }
+        let token = self.tokens[self.next].token;
+        self.next += 1;
+        Ok(Some(to_event(&self.buffer, token)))
     }
 
     /// Skips the next event and, if it opens a container, everything in that.
@@ -94,7 +114,7 @@ impl<R: Read> StreamParser<R> {
     /// After a key, this skips the key's value.
     pub fn skip_value(&mut self) -> Result<(), StreamError> {
         let depth = self.depth();
-        self.advance()?;
+        self.next_event()?;
         if self.depth() > depth {
             self.skip_container()?;
         }
@@ -105,24 +125,46 @@ impl<R: Read> StreamParser<R> {
     pub fn skip_container(&mut self) -> Result<(), StreamError> {
         let depth = self.depth();
         while depth > 0 && self.depth() >= depth {
-            if self.advance()?.is_none() {
+            if self.next_event()?.is_none() {
                 break;
             }
         }
         Ok(())
     }
 
-    fn advance(&mut self) -> Result<Option<Token>, StreamError> {
+    /// Finds the next tokens, and says whether there are any.
+    #[inline(never)]
+    fn refill(&mut self) -> Result<bool, StreamError> {
+        self.next = 0;
+        self.count = 0;
         if self.finished {
-            return Ok(None);
+            return Ok(false);
         }
         loop {
             let ready = &self.buffer[..self.filled];
+            let mut count = self.machine.batch(ready, &mut self.position, self.at_end, &mut self.tokens);
+            // `batch` stops short of the buffer's end, which is where most messages end too.
+            while count > 0 && count < BATCH && ready.len() - self.position < MARGIN {
+                // Anything but a token comes up again when these are used up.
+                let Ok(Step::Token(token)) = self.machine.step(ready, &mut self.position, self.at_end) else {
+                    break;
+                };
+                self.tokens[count] = Placed { token, depth: self.machine.depth() };
+                count += 1;
+            }
+            if count > 0 {
+                self.count = count;
+                return Ok(true);
+            }
             match self.machine.step(ready, &mut self.position, self.at_end) {
-                Ok(Step::Token(token)) => return Ok(Some(token)),
+                Ok(Step::Token(token)) => {
+                    self.tokens[0] = Placed { token, depth: self.machine.depth() };
+                    self.count = 1;
+                    return Ok(true);
+                }
                 Ok(Step::End) => {
                     self.finished = true;
-                    return Ok(None);
+                    return Ok(false);
                 }
                 Ok(Step::NeedMore) => self.fill()?,
                 Err(error) => {

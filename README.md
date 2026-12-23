@@ -123,30 +123,30 @@ Events follow the input as it is read, so a syntax error can come after events t
 
 | | rattlejson | with rustc | simdjson |
 |---|---:|---:|---:|
-| Parse each message by itself | 206 | 327 | **169** |
-| The same, and decode every string and number | 411 | 611 | **315** |
-| Parse a whole connection: `StreamParser`, `iterate_many` | 227 | 411 | **130** |
-| Parse segments of 1460 bytes as they come: `PushParser`, a buffer split at newlines | 224 | 258 | **197** |
-| Write from plain values: `Writer`, `string_builder` | 148 | 121 | **72** |
+| Parse each message by itself | 216 | 338 | **168** |
+| The same, and decode every string and number | 386 | 632 | **314** |
+| Parse a whole connection: `StreamParser`, `iterate_many` | 193 | 171 | **129** |
+| Parse segments of 1460 bytes as they come: `PushParser`, a buffer split at newlines | 230 | 267 | **197** |
+| Write from plain values: `Writer`, `string_builder` | 152 | 120 | **72** |
 
 **Large documents** of 16 MiB, in MiB of JSON per second, so higher is better:
 
 | Document | | rattlejson | with rustc | simdjson On-Demand | simdjson DOM |
 |---|---|---:|---:|---:|---:|
-| `records`: small objects | Events | 741 | 363 | **935** | |
-| | Decode | 344 | 218 | 470 | **627** |
-| | Copy | 334 | 252 | | **346** |
-| `numbers`: coordinate pairs | Events | 809 | 410 | **916** | |
-| | Decode | 450 | 347 | 456 | **521** |
-| | Copy | **416** | 276 | | 256 |
-| `strings`: long text, some escapes | Events | 1749 | 1484 | **2441** | |
-| | Decode | 718 | 662 | **1744** | 1577 |
-| | Copy | **1308** | 1147 | | 774 |
-| `nested`: towers of 64 arrays | Events | **164** | 85 | 97 | |
-| | Decode | 134 | 82 | 87 | **146** |
-| | Copy | 74 | 43 | | **116** |
+| `records`: small objects | Events | 728 | 356 | **936** | |
+| | Decode | 364 | 214 | 470 | **628** |
+| | Copy | 328 | 253 | | **343** |
+| `numbers`: coordinate pairs | Events | 818 | 397 | **900** | |
+| | Decode | 442 | 348 | 455 | **524** |
+| | Copy | **349** | 271 | | 256 |
+| `strings`: long text, some escapes | Events | 1742 | 1552 | **2501** | |
+| | Decode | 737 | 646 | **1749** | 1595 |
+| | Copy | **1287** | 1144 | | 755 |
+| `nested`: towers of 64 arrays | Events | **156** | 85 | 96 | |
+| | Decode | 131 | 83 | 87 | **149** |
+| | Copy | 73 | 45 | | **118** |
 
-`StreamParser` with a 64 KiB buffer reaches 616, 698, 1531 and 133 MiB/s on the four documents.
+`StreamParser` with a 64 KiB buffer reaches 667, 779, 1501 and 146 MiB/s on the four documents.
 
 **Events** visits every value. **Decode** also decodes every string and converts every number to `f64`. **Copy** parses the document and writes it out again.
 

@@ -8,7 +8,7 @@ A JSON parser and writer in [Rattle](https://github.com/anthropics/rattle), a Ru
 
 | Path | Contents |
 |---|---|
-| `src/machine.rs` | The state machine that all parsers share. It sees one buffer, and says `NeedMore` when a token is cut off. |
+| `src/machine.rs` | The state machine that all parsers share. It sees one buffer, and says `NeedMore` when a token is cut off. `batch` is a faster way through it for `StreamParser`. |
 | `src/parser.rs`, `stream.rs`, `push.rs` | Its front ends: a slice, a `Read`, and bytes that the caller hands over |
 | `src/event.rs` | Events, and decoding of text and numbers on request |
 | `src/writer.rs`, `output.rs` | The writer: the rules for what may come next, and the buffer with its fast stores |
@@ -61,6 +61,8 @@ Measured on this code, and often different from rustc:
 - **A field that is stored and then read again makes each store wait for the last.** So `Writer` passes the place to write at along as a value, and stores it once at the end.
 - **Give the common case a short path, and move everything else out of line.** `Machine::step` finds the end of a short string with one 16-byte look, and calls `long_string`, `long_number` and `skip_space` for the rest. This took messages from 285 to 205 ns. With the fallbacks inline, `numbers` was 10 to 20% slower. Moving out the loop over whitespace won back the last 5%.
 - **The benchmark has no indented JSON,** no strings of 16 to 60 bytes and little text that isn't ASCII. Measure those too when you change how strings or whitespace are read. Vectors in `skip_space` read indented JSON 30% faster than words do, but made messages 7% slower.
+- **`StreamParser` finds up to 64 tokens at a time.** `Machine::batch` keeps its place in registers, and `next_event` only takes the next token from an array. This took a connection from about 225 to 190 ns per message, and indented JSON is 14% faster to stream, but text of 24 or more bytes is 5 to 8% slower. It leaves everything unusual to `step`: sending brackets and words there too made it slower than having no batches. Reading a key and its value with one 32-byte look made it 13% slower, and batches of 16 to 128 tokens did equally well.
+- **`batch` skips input shorter than `MARGIN`,** and the end of any buffer. So **a short test never reaches it.** `check` therefore runs each input again with more after it. An endless loop on a control character passed all the tests before that.
 - **Checking room once is worth a second path.** Each short value in `Writer` takes a 64-byte window of the buffer, stores into that, and leaves anything unusual to a `slow_` function. This took messages from 235 to 180 ns, and inlining `key`, so that literal keys become constants, to 158. The first value of a document always takes the slow path, so **test the writer with more than one value.**
 - **Calls are expensive.** Moving `as_f64` or `Machine::step` out of line didn't help. Moving out a rare path, such as decoding escapes, did.
 - **Classifying 64 bytes ahead, like simdjson, didn't pay off.** It was tried in two ways. Masks that only find the ends of strings and numbers made messages 15 to 20% slower. Marks at every token, as a fast path in `Machine`, took a bare prototype from 274 to 205 ns per message. In the real parsers, the best variant gave `StreamParser` and `PushParser` 13 to 15% on messages, but made `Parser` 22% slower, `numbers` 15% and `strings` 33% slower to stream, and it varied as much with what was inlined.

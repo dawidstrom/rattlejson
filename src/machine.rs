@@ -31,6 +31,25 @@ pub(crate) struct Token {
     pub flag: bool,
 }
 
+/// A token that was found ahead of time, and how many containers are open after it.
+#[derive(Clone, Copy)]
+pub(crate) struct Placed {
+    pub token: Token,
+    pub depth: usize,
+}
+
+impl Placed {
+    pub const NONE: Placed =
+        Placed { token: Token { kind: Kind::Null, start: 0, end: 0, flag: false }, depth: 0 };
+}
+
+/// How many tokens `batch` finds at a time.
+pub(crate) const BATCH: usize = 64;
+
+/// `batch` stops this close to the buffer's end, so that it can look at a quote, `HALF` bytes and what
+/// follows without asking whether they are there.
+pub(crate) const MARGIN: usize = 24;
+
 pub(crate) enum Step {
     Token(Token),
     NeedMore,
@@ -165,6 +184,172 @@ impl Machine {
                     state = State::Value;
                 }
             }
+        }
+    }
+
+    /// Finds up to `BATCH` tokens at once, and says how many.
+    ///
+    /// It does what repeated calls of `step` do, but keeps its place in registers. What is common has
+    /// a short path here, and `step` does the rest. It stops near the buffer's end, and before
+    /// anything that is cut off or wrong.
+    #[inline(never)]
+    pub fn batch(
+        &mut self,
+        buffer: &[u8],
+        position: &mut usize,
+        at_end: bool,
+        tokens: &mut [Placed; BATCH],
+    ) -> usize {
+        // `step` knows how to go on inside a string that was cut off.
+        if self.scanned != 0 || buffer.len() < MARGIN {
+            return 0;
+        }
+        let limit = buffer.len() - MARGIN;
+        let mut count = 0;
+        let mut at = *position;
+        let mut state = self.state;
+        let mut depth = self.open.depth();
+        'next: while count < BATCH && at <= limit {
+            'usual: {
+                let mut byte = buffer[at];
+                if state == State::CommaOrEnd {
+                    let object = self.open.in_object();
+                    if byte == b',' {
+                        state = if object { State::Key } else { State::Value };
+                        at += 1;
+                        byte = buffer[at];
+                    } else if byte == (if object { b'}' } else { b']' }) {
+                        self.open.pop();
+                        depth -= 1;
+                        let kind = if object { Kind::EndObject } else { Kind::EndArray };
+                        tokens[count] = Placed { token: Token { kind, start: at, end: at + 1, flag: false }, depth };
+                        count += 1;
+                        at += 1;
+                        state = if depth == 0 { State::Done } else { State::CommaOrEnd };
+                        continue 'next;
+                    } else if byte > b' ' {
+                        break 'usual;
+                    }
+                }
+                if byte <= b' ' {
+                    // One space or line break is quicker to pass here.
+                    let single = is_space(byte) && buffer[at + 1] > b' ';
+                    let next = if single { at + 1 } else { skip_space(buffer, at) };
+                    if next == at {
+                        break 'usual;
+                    }
+                    at = next;
+                    continue 'next;
+                }
+
+                if state == State::Key || state == State::KeyOrEnd {
+                    if byte != b'"' {
+                        break 'usual;
+                    }
+                    let start = at + 1;
+                    let size = short_text(buffer, start);
+                    if size == HALF {
+                        break 'usual;
+                    }
+                    let end = start + size;
+                    tokens[count] = Placed { token: Token { kind: Kind::Key, start, end, flag: false }, depth };
+                    count += 1;
+                    at = end + 1;
+                    state = State::Colon;
+                    if buffer[at] != b':' {
+                        continue 'next;
+                    }
+                    at += 1;
+                    state = State::Value;
+                    // Go straight on to the value, if there is room for it.
+                    if count == BATCH || at > limit || buffer[at] <= b' ' {
+                        continue 'next;
+                    }
+                    byte = buffer[at];
+                } else if state == State::Colon || (state == State::Done && !self.many) {
+                    break 'usual;
+                }
+
+                let token;
+                if byte == b'"' {
+                    let start = at + 1;
+                    let size = short_text(buffer, start);
+                    if size == HALF {
+                        break 'usual;
+                    }
+                    token = Token { kind: Kind::String, start, end: start + size, flag: false };
+                    at = start + size + 1;
+                } else if byte.wrapping_sub(b'0') <= 9 || byte == b'-' {
+                    let Some((size, integer)) = plain_number(buffer, at) else {
+                        break 'usual;
+                    };
+                    token = Token { kind: Kind::Number, start: at, end: at + size, flag: integer };
+                    at += size;
+                } else if byte == b'{' || byte == b'[' {
+                    if depth >= self.max_depth {
+                        break 'usual;
+                    }
+                    let object = byte == b'{';
+                    self.open.push(object);
+                    depth += 1;
+                    let kind = if object { Kind::BeginObject } else { Kind::BeginArray };
+                    tokens[count] = Placed { token: Token { kind, start: at, end: at + 1, flag: false }, depth };
+                    count += 1;
+                    at += 1;
+                    state = if object { State::KeyOrEnd } else { State::ValueOrEnd };
+                    continue 'next;
+                } else {
+                    let word = load(buffer, at) as u32;
+                    let (kind, size) = if word == u32::from_le_bytes(*b"true") {
+                        (Kind::True, 4)
+                    } else if word == u32::from_le_bytes(*b"null") {
+                        (Kind::Null, 4)
+                    } else if word == u32::from_le_bytes(*b"fals") && buffer[at + 4] == b'e' {
+                        (Kind::False, 5)
+                    } else {
+                        break 'usual;
+                    };
+                    token = Token { kind, start: at, end: at + size, flag: false };
+                    at += size;
+                }
+                tokens[count] = Placed { token, depth };
+                count += 1;
+                state = if depth == 0 { State::Done } else { State::CommaOrEnd };
+                continue 'next;
+            }
+
+            *position = at;
+            self.state = state;
+            let Some(token) = self.unusual(buffer, position, at_end) else {
+                return count;
+            };
+            at = *position;
+            state = self.state;
+            depth = self.open.depth();
+            tokens[count] = Placed { token, depth };
+            count += 1;
+        }
+        *position = at;
+        self.state = state;
+        count
+    }
+
+    /// The next token, if there is one. Anything else comes up again in the next `step`.
+    #[inline(never)]
+    fn unusual(&mut self, buffer: &[u8], position: &mut usize, at_end: bool) -> Option<Token> {
+        // Mostly this is a string that isn't short.
+        let step = match self.state {
+            State::Key | State::KeyOrEnd if buffer[*position] == b'"' => {
+                self.long_string(buffer, position, at_end, Kind::Key)
+            }
+            State::Value | State::ValueOrEnd if buffer[*position] == b'"' => {
+                self.long_string(buffer, position, at_end, Kind::String)
+            }
+            _ => self.step(buffer, position, at_end),
+        };
+        match step {
+            Ok(Step::Token(token)) => Some(token),
+            _ => None,
         }
     }
 

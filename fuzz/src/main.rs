@@ -33,10 +33,19 @@ fn main() {
         // Four ways to parse and copy have to agree.
         let mut a = Writer::new(Vec::new());
         let mut a_ok = true;
-        for e in Parser::new(d) { match e { Ok(e) => a.event(&e).unwrap(), Err(_) => a_ok = false } }
+        let mut a_end = (0, None);
+        for e in Parser::new(d) { match e { Ok(e) => { a.event(&e).unwrap(); a_end.0 += 1 } Err(e) => { a_ok = false; a_end.1 = Some(e) } } }
         let mut b = Writer::new(Vec::new());
-        let mut s = StreamParser::with_capacity(3, d);
-        let b_ok = loop { match s.next_event() { Ok(Some(e)) => b.event(&e).unwrap(), Ok(None) => break true, Err(_) => break false } };
+        // With a small buffer it finds one token at a time, and with a large one many.
+        let mut s = StreamParser::with_capacity(if round % 3 == 0 { 3 } else { 4096 }, d);
+        let mut b_end = (0, None);
+        let b_ok = loop { match s.next_event() {
+            Ok(Some(e)) => { b.event(&e).unwrap(); b_end.0 += 1 }
+            Ok(None) => break true,
+            Err(StreamError::Syntax(e)) => { b_end.1 = Some(e); break false }
+            Err(StreamError::Io(_)) => panic!("a slice can't fail"),
+        } };
+        assert!(a_end == b_end);
         let mut c = Writer::new(Vec::new());
         let mut u = PushParser::new();
         let mut c_ok = true;
@@ -57,6 +66,10 @@ fn main() {
         let mut w = Writer::new(Vec::new()).with_many_documents();
         for e in Parser::new(&twice).with_many_documents() { w.event(&e.unwrap()).unwrap(); }
         let lines = w.finish().unwrap();
+        let mut w = Writer::new(Vec::new()).with_many_documents();
+        let mut s = StreamParser::new(&twice[..]).with_many_documents();
+        while let Some(e) = s.next_event().unwrap() { w.event(&e).unwrap(); }
+        assert!(lines == w.finish().unwrap());
         assert!(lines.len() == 2 * a.len() + 2 && lines[..a.len()] == a[..] && lines[a.len() + 1..lines.len() - 1] == a[..]);
         let mut w = Writer::new(Vec::new());
         if round % 4 > 1 { w = w.with_indent(round % 4 - 2); }

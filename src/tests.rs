@@ -97,6 +97,13 @@ fn check(input: &[u8]) -> (String, Option<Error>) {
     }
     assert_eq!(walk_stream(input, usize::MAX, 65536), whole);
     assert_eq!(walk_push(input, usize::MAX), whole);
+
+    // `StreamParser` reads short input and the end of any a token at a time, so also put more after it.
+    let mut longer = input.to_vec();
+    longer.extend_from_slice(&[b' '; 50]);
+    let whole_longer = walk(&longer);
+    assert_eq!(walk_stream(&longer, usize::MAX, 65536), whole_longer);
+    assert_eq!(walk_stream(&longer, 40, 64), whole_longer);
     whole
 }
 
@@ -990,5 +997,65 @@ fn skips_whitespace_of_every_length() {
             let bad = format!("[{}\u{b}1]", space);
             refuses(bad.as_bytes(), ErrorKind::UnexpectedByte, 1 + space.len());
         }
+    }
+}
+
+#[test]
+fn keeps_its_place_among_tokens_found_ahead() {
+    // More tokens than are found at once, of every kind, close together and far apart.
+    let item = "{\"id\":17,\"a key that is longer than one look\":[-1.5e3,0.12345678901234567],\"b\" : \"x\",\n \"c\":[{},[]],\"d\":\"smörgås \\n and more of it\",\"e\":[true,false,null]}\n";
+    let input = item.repeat(9);
+    let input = input.as_bytes();
+    for step in [1, 7, 30, 100, 1000, usize::MAX] {
+        let reader = Trickle { left: input, step, interrupted: false };
+        let mut stream = StreamParser::with_capacity(4096, reader).with_many_documents();
+        let mut parser = Parser::new(input).with_many_documents();
+        loop {
+            let mut seen = String::new();
+            let mut expected = String::new();
+            match stream.next_event() {
+                Ok(Some(event)) => show(&event, &mut seen),
+                Ok(None) => {}
+                Err(_) => panic!("refused"),
+            }
+            match parser.next_event() {
+                Ok(Some(event)) => show(&event, &mut expected),
+                Ok(None) => {}
+                Err(_) => panic!("refused"),
+            }
+            assert_eq!(seen, expected);
+            assert_eq!(stream.depth(), parser.depth());
+            // One may be past a comma or colon, and the other still before it.
+            let from = stream.offset().min(parser.offset());
+            let to = stream.offset().max(parser.offset());
+            assert!(to - from <= 1 || seen.is_empty());
+            assert!(from == to || seen.is_empty() || input[from] == b',' || input[from] == b':');
+            if seen.is_empty() {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn gives_the_tokens_before_an_error() {
+    for (bad, kind) in [
+        ("\u{1}", ErrorKind::UnexpectedByte),
+        ("]", ErrorKind::UnexpectedByte),
+        ("}", ErrorKind::UnexpectedByte),
+        (":", ErrorKind::UnexpectedByte),
+        ("trux", ErrorKind::UnexpectedByte),
+        ("01", ErrorKind::InvalidNumber),
+        ("\"\u{1}\"", ErrorKind::ControlCharacter),
+        ("\"a long string with a bad \\x\"", ErrorKind::InvalidEscape),
+    ] {
+        for before in ["", "[", "{", "[1", "[1,", "{\"a\"", "{\"a\":", "{\"a\":1", "{\"a\":1,", "[[]", "1"] {
+            let input = format!("{}{} , 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15", before, bad);
+            check(input.as_bytes());
+        }
+        let input = format!("[1,{},2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]", bad);
+        let (seen, error) = check(input.as_bytes());
+        assert_eq!(seen.starts_with("[n<1>"), true);
+        assert_eq!(error.map(|error| error.kind), Some(kind));
     }
 }
