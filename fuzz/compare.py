@@ -26,7 +26,8 @@ def value(depth=0):
     if kind == 2:
         return rng.uniform(-1, 1) * 10 ** rng.randrange(-300, 300)
     if kind < 6:
-        return "".join(rng.choice(PIECES) for _ in range(rng.randrange(12)))
+        # Some are long enough for the code that looks at blocks of bytes.
+        return "".join(rng.choice(PIECES) for _ in range(rng.randrange(rng.choice([12, 12, 150]))))
     if kind == 6:
         return [value(depth + 1) for _ in range(rng.randrange(5))]
     return {str(value(9)): value(depth + 1) for _ in range(rng.randrange(5))}

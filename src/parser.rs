@@ -43,7 +43,7 @@ impl<'a> Parser<'a> {
         self.machine.depth()
     }
 
-    /// How many bytes have been consumed.
+    /// How many bytes have been consumed. This may include a comma or colon after the last event.
     pub fn offset(&self) -> usize {
         self.position
     }

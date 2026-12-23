@@ -12,9 +12,11 @@ A JSON parser and writer in [Rattle](https://github.com/anthropics/rattle), a Ru
 | `src/parser.rs`, `stream.rs`, `push.rs` | Its front ends: a slice, a `Read`, and bytes that the caller hands over |
 | `src/event.rs` | Events, and decoding of text and numbers on request |
 | `src/writer.rs`, `output.rs` | The writer: the rules for what may come next, and the buffer with its fast stores |
+| `src/vector.rs` | All SIMD code: scanning and copying long text, and finding digits |
 | `src/stack.rs` | The open containers, one bit each |
 | `src/tests.rs` | All unit tests |
 | `bench/`, `fuzz/` | The benchmark, and the comparison with Python's `json` |
+| `bench/simdjson/` | The same benchmark for simdjson, in C++. Change its generators and `bench/src/main.rs` together: both print a checksum. |
 | `proofs/Lib.antt` | The default proof tactic. There are no handwritten proofs yet. |
 
 ## Setup
@@ -36,14 +38,14 @@ After a change that may affect speed, also run `bazel run //bench` before and af
 For quick feedback without Rattle, which doesn't replace the above:
 
 ```sh
-mkdir -p build && rustc --edition 2021 --test src/lib.rs -o build/tests && build/tests
+mkdir -p build && rustc +nightly --edition 2021 -Zcrate-attr='feature(portable_simd)' --test src/lib.rs -o build/tests && build/tests
 ```
 
 ## Rules
 
 - **No `unsafe`,** and no dependencies beyond Rattle's `std`.
 - **Never weaken a proof to make it pass.** Don't add `proved = False`, `unproved` or `axioms` to the library or its tests. If a goal can't be proved, say which and why. Only `bench` and `fuzz` skip proofs.
-- **Keep the sources valid Rust.** They are `.rs` files, so that rustc can check them too. A contract needs a `.rt` file, which gives that up, so discuss it first.
+- **Keep the sources valid Rust.** They are `.rs` files, so that a nightly rustc can check them too. `std::simd` needs the nightly, and Rattle refuses `#![feature(..)]`, so the flag goes on the command line. A contract needs a `.rt` file, which gives that up, so discuss it first.
 - **Nothing recurses over the input,** and no input may cause a panic. A panic aborts the whole process.
 - **All parsers give the same events and errors,** however the input is cut up. `check` in `tests.rs` tests this, so send new syntax tests through it.
 - **Published figures are measured.** If you change the README's numbers, give the machine, the date and the versions, and don't mix runs of different code.
@@ -55,6 +57,11 @@ Measured on this code, and often different from rustc:
 
 - **An enum holds its variants side by side,** so an `Event` is about ten words, and each move copies them. Don't pass events through layers of inlined code. This is why `Writer::event` is `#[inline(never)]`, which doubled its speed.
 - **Inlining can hurt.** More code in `Machine::step` slows down its main loop, so opening and closing brackets are calls. Keep rare paths `#[cold]`.
+- **Keep vector loops in functions of their own,** called only for long text. Inlined, their constants are loaded whenever the caller runs, with a larger stack frame and `vzeroupper`, which costs more than a short string does. Vectors of 16 bytes are cheaper to inline.
+- **A field that is stored and then read again makes each store wait for the last.** So `Writer` passes the place to write at along as a value, and stores it once at the end.
+- **Calls are expensive.** Moving `as_f64` or `Machine::step` out of line didn't help. Moving out a rare path, such as decoding escapes, did.
+- **Classifying 64 bytes ahead, like simdjson, didn't pay off.** It was tried in two ways. Masks that only find the ends of strings and numbers made messages 15 to 20% slower. Marks at every token, as a fast path in `Machine`, took a bare prototype from 274 to 205 ns per message. In the real parsers, the best variant gave `StreamParser` and `PushParser` 13 to 15% on messages, but made `Parser` 22% slower, `numbers` 15% and `strings` 33% slower to stream, and it varied as much with what was inlined.
 - **Appending a few bytes to a `Vec` is slow.** `Output` reserves room once for each value and then stores into it.
 - **`u64::from_le_bytes` on eight indexed bytes becomes a single load,** with one bounds check.
+- **The program around the parser matters.** Adding one function to the benchmark slowed `numbers` by 20%, with the same library. Compare library changes with an unchanged benchmark, and don't trust a gain that shows up in one figure only.
 - **Guesses are often wrong.** Change one thing, measure it, and drop it if the gain is within the noise of about 3%. `perf record -e cpu-clock` and `perf annotate` work under WSL2.

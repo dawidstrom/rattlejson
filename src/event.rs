@@ -1,4 +1,5 @@
-use crate::machine::{hex4, Kind, Token};
+use crate::machine::{hex4, load, stops, Kind, Token};
+use crate::vector::{skip_text, WIDTH};
 
 /// The powers of ten that an `f64` holds exactly.
 const POWERS: [f64; 23] = [
@@ -63,43 +64,47 @@ impl<'a> Text<'a> {
 
     /// Appends the decoded text to `out`, so that one buffer can serve many strings.
     pub fn decode_into(&self, out: &mut String) {
-        let raw = self.raw;
-        if !self.escaped {
-            out.push_str(text(raw));
+        if self.escaped {
+            decode_escapes(self.raw, out);
+        } else {
+            out.push_str(text(self.raw));
+        }
+    }
+}
+
+// Apart, so that code that decodes doesn't grow by all of this.
+#[inline(never)]
+fn decode_escapes(raw: &[u8], out: &mut String) {
+    let checked = text(raw);
+    let mut i = 0;
+    loop {
+        let plain = i;
+        i = next_escape(raw, i);
+        out.push_str(&checked[plain..i]);
+        if i == raw.len() {
             return;
         }
-        let mut plain = 0;
-        let mut i = 0;
-        while i < raw.len() {
-            if raw[i] != b'\\' {
-                i += 1;
-                continue;
-            }
-            out.push_str(text(&raw[plain..i]));
-            let decoded = match raw[i + 1] {
-                b'b' => '\u{8}',
-                b'f' => '\u{c}',
-                b'n' => '\n',
-                b'r' => '\r',
-                b't' => '\t',
-                b'u' => {
-                    let mut code = hex4(raw, i + 2).unwrap_or(0xFFFD);
-                    i += 4;
-                    if code >= 0xD800 && code < 0xDC00 {
-                        // The scanner has checked that the other half follows.
-                        let low = hex4(raw, i + 4).unwrap_or(0xDC00);
-                        code = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00);
-                        i += 6;
-                    }
-                    char::from_u32(code).unwrap_or('\u{FFFD}')
+        let decoded = match raw[i + 1] {
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => {
+                let mut code = hex4(raw, i + 2).unwrap_or(0xFFFD);
+                i += 4;
+                if code >= 0xD800 && code < 0xDC00 {
+                    // The scanner has checked that the other half follows.
+                    let low = hex4(raw, i + 4).unwrap_or(0xDC00);
+                    code = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00);
+                    i += 6;
                 }
-                other => other as char,
-            };
-            out.push(decoded);
-            i += 2;
-            plain = i;
-        }
-        out.push_str(text(&raw[plain..]));
+                char::from_u32(code).unwrap_or('\u{FFFD}')
+            }
+            other => other as char,
+        };
+        out.push(decoded);
+        i += 2;
     }
 }
 
@@ -160,13 +165,68 @@ impl<'a> Number<'a> {
     }
 }
 
+/// The place of the first backslash at or after `from`, or the end.
+fn next_escape(raw: &[u8], from: usize) -> usize {
+    let mut at = from;
+    if raw.len() - at >= WIDTH {
+        // Between a string's quotes, all that this can stop at is a backslash.
+        at = skip_text(raw, at).0;
+    }
+    while raw.len() - at >= 8 {
+        let stops = stops(load(raw, at));
+        if stops != 0 {
+            return at + (stops.trailing_zeros() / 8) as usize;
+        }
+        at += 8;
+    }
+    while at < raw.len() && raw[at] != b'\\' {
+        at += 1;
+    }
+    at
+}
+
 /// The value of at most 19 digits.
 fn whole(digits: &[u8]) -> u64 {
-    let mut value = 0u64;
-    for &byte in digits {
-        value = value * 10 + (byte - b'0') as u64;
+    more_digits(digits, 0, 0).1
+}
+
+/// Reads digits from `from` on, as if they came right after those of `value`. Gives the place of the
+/// first other byte. More than 19 digits in all give a wrong value.
+#[inline(always)]
+fn more_digits(raw: &[u8], from: usize, value: u64) -> (usize, u64) {
+    let mut at = from;
+    let mut value = value;
+    while raw.len() - at >= 8 {
+        match eight_digits(load(raw, at)) {
+            Some(eight) => value = value.wrapping_mul(100_000_000).wrapping_add(eight),
+            None => break,
+        }
+        at += 8;
     }
-    value
+    while at < raw.len() {
+        let digit = raw[at].wrapping_sub(b'0');
+        if digit > 9 {
+            break;
+        }
+        value = value.wrapping_mul(10).wrapping_add(digit as u64);
+        at += 1;
+    }
+    (at, value)
+}
+
+/// The value of eight digits, the first of which is the lowest byte, if they are all digits.
+#[inline(always)]
+fn eight_digits(word: u64) -> Option<u64> {
+    let highs = 0xF0F0_F0F0_F0F0_F0F0;
+    // Adding 6 carries out of the low half of `:` to `?`, which share their high half with digits.
+    let carried = word.wrapping_add(0x0606_0606_0606_0606);
+    if (word & highs) | (carried & highs) >> 4 != 0x3333_3333_3333_3333 {
+        return None;
+    }
+    // Each step joins neighbours: digits to pairs, pairs to fours, fours to eight.
+    let pairs = (word & 0x0F0F_0F0F_0F0F_0F0F).wrapping_mul(10 << 8 | 1) >> 8;
+    let fours = (pairs & 0x00FF_00FF_00FF_00FF).wrapping_mul(100 << 16 | 1) >> 16;
+    Some((fours & 0x0000_FFFF_0000_FFFF).wrapping_mul(10000 << 32 | 1) >> 32)
 }
 
 /// A number's value, if one rounded operation on exact values gives it.
@@ -179,22 +239,15 @@ fn short_float(raw: &[u8]) -> Option<f64> {
         return None;
     }
     let negative = raw[0] == b'-';
-    let mut at = negative as usize;
-    let mut digits = 0u64;
+    let (mut at, mut digits) = more_digits(raw, negative as usize, 0);
     let mut power = 0i32;
-    let mut fraction = false;
-    while at < raw.len() {
-        let byte = raw[at];
-        if byte >= b'0' && byte <= b'9' {
-            digits = digits * 10 + (byte - b'0') as u64;
-            power -= fraction as i32;
-        } else if byte == b'.' {
-            fraction = true;
-        } else {
-            power += short_exponent(&raw[at + 1..])?;
-            break;
-        }
-        at += 1;
+    if at < raw.len() && raw[at] == b'.' {
+        let fraction = at + 1;
+        (at, digits) = more_digits(raw, fraction, digits);
+        power = -((at - fraction) as i32);
+    }
+    if at < raw.len() {
+        power += short_exponent(&raw[at + 1..])?;
     }
     if digits > 1 << 53 || power < -22 || power > 22 {
         return None;

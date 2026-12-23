@@ -151,6 +151,18 @@ fn framed(input: &[u8], ends: &[usize]) -> usize {
     count
 }
 
+/// The same, and decodes every string and converts every number.
+fn framed_decoded(input: &[u8], ends: &[usize]) -> usize {
+    let mut text = String::new();
+    let mut length = 0;
+    let mut start = 0;
+    for &end in ends {
+        length += decode_with(&input[start..end], &mut text);
+        start = end;
+    }
+    length
+}
+
 /// One parser that reads a whole connection.
 fn connection(input: &[u8], _ends: &[usize]) -> usize {
     let mut parser = StreamParser::new(Segments(input)).with_many_documents();
@@ -245,14 +257,17 @@ fn stream(input: &[u8]) -> usize {
 
 /// Also decodes every string and converts every number.
 fn decode(input: &[u8]) -> usize {
-    let mut text = String::new();
+    decode_with(input, &mut String::new())
+}
+
+fn decode_with(input: &[u8], text: &mut String) -> usize {
     let mut sum = 0.0;
     let mut length = 0;
     for event in Parser::new(input) {
         match event {
             Ok(Event::Key(value)) | Ok(Event::String(value)) => {
                 text.clear();
-                value.decode_into(&mut text);
+                value.decode_into(text);
                 length += text.len();
             }
             Ok(Event::Number(value)) => sum += value.as_f64(),
@@ -281,6 +296,14 @@ fn copy(input: &[u8]) -> usize {
         Ok(out) => out.len(),
         Err(_) => panic!("the document isn't complete"),
     }
+}
+
+/// Mixes a document into a checksum, which `simdjson/bench.cpp` prints too.
+fn checksum(input: &[u8], mut hash: u64) -> u64 {
+    for &byte in input {
+        hash = (hash ^ byte as u64).wrapping_mul(0x100_0000_01B3);
+    }
+    hash
 }
 
 /// The best time for one message, in nanoseconds.
@@ -321,6 +344,22 @@ fn main() {
 
     println!("rattlejson {}, MiB/s, best of {}", rattlejson::VERSION, ROUNDS);
     println!();
+    let (text, ends) = messages(&mut random);
+    let lines = text.as_bytes();
+    let mut hash = 0;
+    let mut count = 0;
+    let mut length = 0;
+    for (_, text) in documents.iter() {
+        hash = checksum(text.as_bytes(), hash);
+        count += events(text.as_bytes());
+        length += decode(text.as_bytes());
+    }
+    hash = checksum(lines, hash);
+    count += framed(lines, &ends);
+    length += framed_decoded(lines, &ends);
+    println!("Check: input {:016x}, {} events, {} bytes of text", hash, count, length);
+    println!();
+
     println!("| Document | Events | Stream | Decode | Copy |");
     println!("|---|---:|---:|---:|---:|");
     for (name, text) in documents.iter() {
@@ -335,18 +374,17 @@ fn main() {
         );
     }
 
-    let (text, ends) = messages(&mut random);
-    let input = text.as_bytes();
     println!();
-    println!("Messages of {} bytes on average, ns per message", input.len() / ends.len());
+    println!("Messages of {} bytes on average, ns per message", lines.len() / ends.len());
     println!();
-    println!("| Framed | Connection | Pushed | Written |");
-    println!("|---:|---:|---:|---:|");
+    println!("| Framed | Framed, decoded | Connection | Pushed | Written |");
+    println!("|---:|---:|---:|---:|---:|");
     println!(
-        "| {:.0} | {:.0} | {:.0} | {:.0} |",
-        per_message(input, &ends, framed),
-        per_message(input, &ends, connection),
-        per_message(input, &ends, pushed),
-        per_message(input, &ends, written),
+        "| {:.0} | {:.0} | {:.0} | {:.0} | {:.0} |",
+        per_message(lines, &ends, framed),
+        per_message(lines, &ends, framed_decoded),
+        per_message(lines, &ends, connection),
+        per_message(lines, &ends, pushed),
+        per_message(lines, &ends, written),
     );
 }

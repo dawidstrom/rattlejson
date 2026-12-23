@@ -88,54 +88,44 @@ impl<W: Write> Writer<W> {
 
     pub fn key(&mut self, key: &str) -> io::Result<()> {
         let text = key.as_bytes();
-        if !self.before_key(Output::escaped_room(text.len().min(PIECE))) {
+        let Some(at) = self.before_key(Output::escaped_room(text.len().min(PIECE))) else {
             return misplaced();
-        }
-        self.buffer.put(b'"');
-        if text.len() <= PIECE {
-            self.buffer.escaped(text);
-        } else {
-            self.escape_long(text)?;
-        }
-        self.buffer.put(b'"');
-        self.after_key();
+        };
+        let at = self.buffer.put(at, b'"');
+        let at = if text.len() <= PIECE { self.buffer.escaped(at, text) } else { self.escape_long(at, text)? };
+        let at = self.buffer.put(at, b'"');
+        self.after_key(at);
         self.spill()
     }
 
     pub fn string(&mut self, value: &str) -> io::Result<()> {
         let text = value.as_bytes();
-        if !self.before_value(Output::escaped_room(text.len().min(PIECE))) {
+        let Some(at) = self.before_value(Output::escaped_room(text.len().min(PIECE))) else {
             return misplaced();
-        }
-        self.buffer.put(b'"');
-        if text.len() <= PIECE {
-            self.buffer.escaped(text);
-        } else {
-            self.escape_long(text)?;
-        }
-        self.buffer.put(b'"');
-        self.after_value();
+        };
+        let at = self.buffer.put(at, b'"');
+        let at = if text.len() <= PIECE { self.buffer.escaped(at, text) } else { self.escape_long(at, text)? };
+        let at = self.buffer.put(at, b'"');
+        self.after_value(at);
         self.spill()
     }
 
     pub fn i64(&mut self, value: i64) -> io::Result<()> {
-        if !self.before_value(NUMBER) {
+        let Some(at) = self.before_value(NUMBER) else {
             return misplaced();
-        }
-        if value < 0 {
-            self.buffer.put(b'-');
-        }
-        self.buffer.number(value.unsigned_abs());
-        self.after_value();
+        };
+        let at = if value < 0 { self.buffer.put(at, b'-') } else { at };
+        let at = self.buffer.number(at, value.unsigned_abs());
+        self.after_value(at);
         self.spill()
     }
 
     pub fn u64(&mut self, value: u64) -> io::Result<()> {
-        if !self.before_value(NUMBER) {
+        let Some(at) = self.before_value(NUMBER) else {
             return misplaced();
-        }
-        self.buffer.number(value);
-        self.after_value();
+        };
+        let at = self.buffer.number(at, value);
+        self.after_value(at);
         self.spill()
     }
 
@@ -144,14 +134,15 @@ impl<W: Write> Writer<W> {
         if !value.is_finite() {
             return misuse("JSON has no NaN or infinity");
         }
-        if !self.before_value(NUMBER) {
+        let Some(at) = self.before_value(NUMBER) else {
             return misplaced();
-        }
-        if !self.buffer.short_float(value) {
+        };
+        let at = match self.buffer.short_float(at, value) {
+            Some(end) => end,
             // `Debug` keeps the `.0` of a whole number, and gives a large one an exponent.
-            self.buffer.copy(format!("{:?}", value).as_bytes());
-        }
-        self.after_value();
+            None => self.buffer.copy(at, format!("{:?}", value).as_bytes()),
+        };
+        self.after_value(at);
         self.spill()
     }
 
@@ -174,24 +165,24 @@ impl<W: Write> Writer<W> {
             Event::EndArray => self.end_array(),
             Event::Key(text) => {
                 let raw = text.raw();
-                if !self.before_key(raw.len().min(LIMIT)) {
+                let Some(at) = self.before_key(raw.len().min(LIMIT)) else {
                     return misplaced();
-                }
-                self.buffer.put(b'"');
-                self.raw(raw)?;
-                self.buffer.put(b'"');
-                self.after_key();
+                };
+                let at = self.buffer.put(at, b'"');
+                let at = self.raw(at, raw)?;
+                let at = self.buffer.put(at, b'"');
+                self.after_key(at);
                 self.spill()
             }
             Event::String(text) => {
                 let raw = text.raw();
-                if !self.before_value(raw.len().min(LIMIT)) {
+                let Some(at) = self.before_value(raw.len().min(LIMIT)) else {
                     return misplaced();
-                }
-                self.buffer.put(b'"');
-                self.raw(raw)?;
-                self.buffer.put(b'"');
-                self.after_value();
+                };
+                let at = self.buffer.put(at, b'"');
+                let at = self.raw(at, raw)?;
+                let at = self.buffer.put(at, b'"');
+                self.after_value(at);
                 self.spill()
             }
             Event::Number(number) => self.raw_value(number.raw()),
@@ -230,10 +221,11 @@ impl<W: Write> Writer<W> {
     // full buffers and long text can meet an error of `out`.
 
     fn begin(&mut self, bracket: u8, object: bool, next: Next) -> io::Result<()> {
-        if !self.before_value(0) {
+        let Some(at) = self.before_value(0) else {
             return misplaced();
-        }
-        self.buffer.put(bracket);
+        };
+        let at = self.buffer.put(at, bracket);
+        self.buffer.set_len(at);
         self.open.push(object);
         self.next = next;
         self.spill()
@@ -245,123 +237,138 @@ impl<W: Write> Writer<W> {
             return misplaced();
         }
         self.open.pop();
+        let mut at = self.buffer.len();
         if self.next == full {
-            self.new_line(0);
+            at = self.new_line(at, 0);
         }
-        self.buffer.put(bracket);
-        self.after_value();
+        let at = self.buffer.put(at, bracket);
+        self.after_value(at);
         self.spill()
     }
 
-    /// Whether a key can go here. If so, it writes what comes before it, and leaves room for what
-    /// surrounds the key and for `room` more bytes.
+    // They also pass on the place where the output goes on, as `Output` does.
+
+    /// Writes what comes before a key, and leaves room for what surrounds the key and for `room` more
+    /// bytes. Gives `None` if no key can go here.
     #[inline(always)]
-    fn before_key(&mut self, room: usize) -> bool {
+    fn before_key(&mut self, room: usize) -> Option<usize> {
         self.buffer.reserve(AROUND + room);
+        let mut at = self.buffer.len();
         if self.next == Next::KeyOrEnd {
-            self.buffer.put(b',');
+            at = self.buffer.put(at, b',');
         } else if self.next != Next::FirstKey {
-            return false;
+            return None;
         }
-        self.new_line(room);
-        true
+        Some(self.new_line(at, room))
     }
 
     #[inline(always)]
-    fn after_key(&mut self) {
+    fn after_key(&mut self, at: usize) {
         self.next = Next::Value;
-        self.buffer.put(b':');
+        let mut at = self.buffer.put(at, b':');
         if self.indent.is_some() {
-            self.buffer.put(b' ');
+            at = self.buffer.put(at, b' ');
         }
+        self.buffer.set_len(at);
     }
 
     /// The same for a value.
     #[inline(always)]
-    fn before_value(&mut self, room: usize) -> bool {
+    fn before_value(&mut self, room: usize) -> Option<usize> {
         self.buffer.reserve(AROUND + room);
+        let mut at = self.buffer.len();
         if self.next == Next::Value {
-            return true;
+            return Some(at);
         }
         if self.next == Next::ItemOrEnd {
-            self.buffer.put(b',');
+            at = self.buffer.put(at, b',');
         } else if self.next != Next::FirstItem {
-            return false;
+            return None;
         }
-        self.new_line(room);
-        true
+        Some(self.new_line(at, room))
     }
 
     #[inline(always)]
-    fn after_value(&mut self) {
+    fn after_value(&mut self, at: usize) {
+        let mut at = at;
         self.next = if self.open.in_object() {
             Next::KeyOrEnd
         } else if self.open.depth() > 0 {
             Next::ItemOrEnd
         } else if self.lines {
-            self.buffer.put(b'\n');
+            at = self.buffer.put(at, b'\n');
             Next::Value
         } else {
             Next::Done
         };
+        self.buffer.set_len(at);
     }
 
     /// Starts an indented line, unless the output is compact.
     #[inline(always)]
-    fn new_line(&mut self, room: usize) {
-        if let Some(spaces) = self.indent {
-            self.indented_line(spaces, room);
+    fn new_line(&mut self, at: usize, room: usize) -> usize {
+        match self.indent {
+            Some(spaces) => self.indented_line(at, spaces, room),
+            None => at,
         }
     }
 
     #[inline(never)]
-    fn indented_line(&mut self, spaces: usize, room: usize) {
-        self.buffer.put(b'\n');
+    fn indented_line(&mut self, at: usize, spaces: usize, room: usize) -> usize {
+        let at = self.buffer.put(at, b'\n');
+        self.buffer.set_len(at);
         for _ in 0..self.open.depth() {
             for _ in 0..spaces {
                 self.buffer.reserve(1);
-                self.buffer.put(b' ');
+                let at = self.buffer.put(self.buffer.len(), b' ');
+                self.buffer.set_len(at);
             }
         }
         // The indentation may have used up the room for what follows.
         self.buffer.reserve(AROUND + room);
+        self.buffer.len()
     }
 
     /// Writes a number or a word as it is.
     fn raw_value(&mut self, value: &[u8]) -> io::Result<()> {
-        if !self.before_value(value.len().min(LIMIT)) {
+        let Some(at) = self.before_value(value.len().min(LIMIT)) else {
             return misplaced();
-        }
-        self.raw(value)?;
-        self.after_value();
+        };
+        let at = self.raw(at, value)?;
+        self.after_value(at);
         self.spill()
     }
 
     /// Copies bytes. Long ones go straight to the output.
     #[inline(always)]
-    fn raw(&mut self, raw: &[u8]) -> io::Result<()> {
+    fn raw(&mut self, at: usize, raw: &[u8]) -> io::Result<usize> {
         if raw.len() > LIMIT {
-            return self.raw_long(raw);
+            return self.raw_long(at, raw);
         }
-        self.buffer.copy(raw);
-        Ok(())
+        Ok(self.buffer.copy(at, raw))
     }
 
     #[cold]
     #[inline(never)]
-    fn raw_long(&mut self, raw: &[u8]) -> io::Result<()> {
+    fn raw_long(&mut self, at: usize, raw: &[u8]) -> io::Result<usize> {
+        self.buffer.set_len(at);
         self.empty()?;
-        self.out.write_all(raw)
+        self.out.write_all(raw)?;
+        Ok(0)
     }
 
     #[inline(never)]
-    fn escape_long(&mut self, text: &[u8]) -> io::Result<()> {
+    fn escape_long(&mut self, at: usize, text: &[u8]) -> io::Result<usize> {
+        self.buffer.set_len(at);
         for piece in text.chunks(PIECE) {
             self.buffer.reserve(AROUND + Output::escaped_room(piece.len()));
-            self.buffer.escaped(piece);
+            let at = self.buffer.escaped(self.buffer.len(), piece);
+            self.buffer.set_len(at);
             self.spill()?;
         }
-        Ok(())
+        // Room for what follows the text.
+        self.buffer.reserve(AROUND);
+        Ok(self.buffer.len())
     }
 
     /// Passes the buffer on once it is full.
@@ -376,7 +383,7 @@ impl<W: Write> Writer<W> {
     #[inline(never)]
     fn empty(&mut self) -> io::Result<()> {
         self.out.write_all(self.buffer.as_slice())?;
-        self.buffer.clear();
+        self.buffer.set_len(0);
         Ok(())
     }
 }

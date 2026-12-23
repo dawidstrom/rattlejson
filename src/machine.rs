@@ -5,6 +5,7 @@
 
 use crate::error::{Error, ErrorKind};
 use crate::stack::Stack;
+use crate::vector::{digit_mask, skip_text, DIGITS, WIDTH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -128,7 +129,7 @@ impl Machine {
                         state = if self.open.in_object() { State::Key } else { State::Value };
                         at += 1;
                     } else {
-                        return self.close(byte, at, position);
+                        return self.close(buffer, at, position);
                     }
                 }
                 State::Key | State::KeyOrEnd => {
@@ -138,7 +139,7 @@ impl Machine {
                         return self.string(buffer, position, at_end, Kind::Key);
                     }
                     if state == State::KeyOrEnd {
-                        return self.close(byte, at, position);
+                        return self.close(buffer, at, position);
                     }
                     return fail(ErrorKind::UnexpectedByte, at);
                 }
@@ -153,7 +154,7 @@ impl Machine {
                         b't' => self.word(buffer, position, at_end, b"true", Kind::True),
                         b'f' => self.word(buffer, position, at_end, b"false", Kind::False),
                         b'n' => self.word(buffer, position, at_end, b"null", Kind::Null),
-                        b']' if state == State::ValueOrEnd => self.close(byte, at, position),
+                        b']' if state == State::ValueOrEnd => self.close(buffer, at, position),
                         _ => fail(ErrorKind::UnexpectedByte, at),
                     };
                 }
@@ -172,8 +173,26 @@ impl Machine {
         self.many && self.state == State::Value && self.open.depth() == 0
     }
 
-    fn after_value(&mut self) {
-        self.state = if self.open.depth() == 0 { State::Done } else { State::CommaOrEnd };
+    /// Moves past a key that ends at `at`, and past the colon if it comes right after.
+    #[inline(always)]
+    fn after_key(&mut self, buffer: &[u8], at: usize, position: &mut usize) {
+        let next = at < buffer.len() && buffer[at] == b':';
+        self.state = if next { State::Value } else { State::Colon };
+        *position = at + next as usize;
+    }
+
+    /// Moves past a value that ends at `at`, and past the comma if one comes right after.
+    #[inline(always)]
+    fn after_value(&mut self, buffer: &[u8], at: usize, position: &mut usize) {
+        *position = at;
+        if self.open.depth() == 0 {
+            self.state = State::Done;
+        } else if at < buffer.len() && buffer[at] == b',' {
+            self.state = if self.open.in_object() { State::Key } else { State::Value };
+            *position = at + 1;
+        } else {
+            self.state = State::CommaOrEnd;
+        }
     }
 
     #[inline(never)]
@@ -189,16 +208,15 @@ impl Machine {
     }
 
     #[inline(never)]
-    fn close(&mut self, byte: u8, at: usize, position: &mut usize) -> Result<Step, Error> {
+    fn close(&mut self, buffer: &[u8], at: usize, position: &mut usize) -> Result<Step, Error> {
         let object = self.open.in_object();
         let expected = if object { b'}' } else { b']' };
-        if byte != expected {
+        if buffer[at] != expected {
             return fail(ErrorKind::UnexpectedByte, at);
         }
         let kind = if object { Kind::EndObject } else { Kind::EndArray };
         self.open.pop();
-        self.after_value();
-        *position = at + 1;
+        self.after_value(buffer, at + 1, position);
         Ok(Step::Token(Token { kind, start: at, end: at + 1, flag: false }))
     }
 
@@ -221,13 +239,16 @@ impl Machine {
             }
             i += 1;
         }
-        *position = start + i;
-        self.after_value();
+        self.after_value(buffer, start + i, position);
         Ok(Step::Token(Token { kind, start, end: start + i, flag: false }))
     }
 
     fn number(&mut self, buffer: &[u8], position: &mut usize, at_end: bool) -> Result<Step, Error> {
         let start = *position;
+        if let Some((size, integer)) = plain_number(buffer, start) {
+            self.after_value(buffer, start + size, position);
+            return Ok(Step::Token(Token { kind: Kind::Number, start, end: start + size, flag: integer }));
+        }
         let mut at = start;
         let mut integer = true;
         if buffer[at] == b'-' {
@@ -264,8 +285,7 @@ impl Machine {
         if at == buffer.len() && !at_end {
             return Ok(Step::NeedMore);
         }
-        *position = at;
-        self.after_value();
+        self.after_value(buffer, at, position);
         Ok(Step::Token(Token { kind: Kind::Number, start, end: at, flag: integer }))
     }
 
@@ -276,64 +296,82 @@ impl Machine {
         at_end: bool,
         kind: Kind,
     ) -> Result<Step, Error> {
-        let quote = *position;
-        let start = quote + 1;
+        let start = *position + 1;
         let mut at = start + self.scanned;
+        let mut escaped = self.escaped;
+        let mut non_ascii = self.non_ascii;
         let length = buffer.len();
         loop {
-            // Skip eight bytes at a time while none of them needs a closer look.
+            // Skip eight bytes at a time while none of them needs a closer look, and then whole blocks.
             while length - at >= 8 {
                 let word = load(buffer, at);
-                self.non_ascii |= word & HIGHS != 0;
+                non_ascii |= word & HIGHS != 0;
                 let stops = stops(word);
                 if stops != 0 {
                     at += (stops.trailing_zeros() / 8) as usize;
                     break;
                 }
                 at += 8;
+                if length - at >= WIDTH {
+                    let (end, high) = skip_text(buffer, at);
+                    at = end;
+                    non_ascii |= high;
+                }
             }
             if at == length {
-                return self.pause(at - start, at_end, length);
+                return self.pause(at - start, escaped, non_ascii, at_end, length);
             }
 
             let byte = buffer[at];
             if byte == b'"' {
                 break;
             } else if byte == b'\\' {
-                self.escaped = true;
                 let size = escape(buffer, at, at_end)?;
                 if size == 0 {
-                    return self.pause(at - start, at_end, length);
+                    return self.pause(at - start, true, non_ascii, at_end, length);
                 }
+                escaped = true;
                 at += size;
             } else if byte < 0x20 {
                 return fail(ErrorKind::ControlCharacter, at);
             } else {
-                self.non_ascii |= byte >= 0x80;
+                non_ascii |= byte >= 0x80;
                 at += 1;
             }
         }
 
-        if self.non_ascii && !self.trusted {
+        if non_ascii && !self.trusted {
             if let Err(error) = std::str::from_utf8(&buffer[start..at]) {
                 return fail(ErrorKind::InvalidUtf8, start + error.valid_up_to());
             }
         }
-        let token = Token { kind, start, end: at, flag: self.escaped };
-        self.scanned = 0;
-        self.escaped = false;
-        self.non_ascii = false;
-        *position = at + 1;
-        if kind == Kind::Key {
-            self.state = State::Colon;
-        } else {
-            self.after_value();
+        if self.scanned != 0 {
+            self.scanned = 0;
+            self.escaped = false;
+            self.non_ascii = false;
         }
-        Ok(Step::Token(token))
+        if kind == Kind::Key {
+            self.after_key(buffer, at + 1, position);
+        } else {
+            self.after_value(buffer, at + 1, position);
+        }
+        Ok(Step::Token(Token { kind, start, end: at, flag: escaped }))
     }
 
-    fn pause(&mut self, scanned: usize, at_end: bool, length: usize) -> Result<Step, Error> {
+    #[cold]
+    #[inline(never)]
+    fn pause(
+        &mut self,
+        scanned: usize,
+        escaped: bool,
+        non_ascii: bool,
+        at_end: bool,
+        length: usize,
+    ) -> Result<Step, Error> {
         self.scanned = scanned;
+        // With nothing scanned, neither flag can be set but by the bytes that are scanned again.
+        self.escaped = escaped && scanned > 0;
+        self.non_ascii = non_ascii && scanned > 0;
         cut_off(at_end, length)
     }
 }
@@ -356,6 +394,39 @@ fn bad_number(buffer: &[u8], at: usize, at_end: bool) -> Result<Step, Error> {
     } else {
         fail(ErrorKind::InvalidNumber, at)
     }
+}
+
+/// The size of a number, and whether it is an integer, if it is well-formed, short and has no
+/// exponent. The rest is left to `number`.
+#[inline(always)]
+fn plain_number(buffer: &[u8], start: usize) -> Option<(usize, bool)> {
+    if buffer.len() - start < DIGITS {
+        return None;
+    }
+    // The bits past the block count as other bytes, so every run ends inside a `u64`.
+    let others = !digit_mask(buffer, start);
+    let whole = (buffer[start] == b'-') as usize;
+    let count = (others >> whole).trailing_zeros() as usize;
+    if count == 0 || (count > 1 && buffer[start + whole] == b'0') {
+        return None;
+    }
+    let mut end = whole + count;
+    if end >= DIGITS {
+        return None;
+    }
+    let mut integer = true;
+    if buffer[start + end] == b'.' {
+        integer = false;
+        let count = (others >> (end + 1)).trailing_zeros() as usize;
+        end += 1 + count;
+        if count == 0 || end >= DIGITS {
+            return None;
+        }
+    }
+    if buffer[start + end] | 0x20 == b'e' {
+        return None;
+    }
+    Some((end, integer))
 }
 
 fn is_space(byte: u8) -> bool {

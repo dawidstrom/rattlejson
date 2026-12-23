@@ -1,10 +1,14 @@
 use crate::machine::{load, stops};
+use crate::vector::{copy_text, WIDTH};
 
 /// Bytes that are waiting to be passed on.
 ///
 /// Most pieces of JSON are a few bytes long, and appending each to a `Vec` costs more than the
 /// bytes do. So this makes room once for a whole value, and then stores into it. A store past that
 /// room would panic.
+///
+/// The methods that store take the place to store at, and give the place after it. `set_len` ends a
+/// value. Keeping `length` up to date in between would make each store wait for the one before.
 pub(crate) struct Output {
     bytes: Vec<u8>,
     length: usize,
@@ -29,8 +33,8 @@ impl Output {
         &self.bytes[..self.length]
     }
 
-    pub fn clear(&mut self) {
-        self.length = 0;
+    pub fn set_len(&mut self, length: usize) {
+        self.length = length;
     }
 
     /// Makes room for `count` more bytes.
@@ -49,29 +53,28 @@ impl Output {
     }
 
     #[inline(always)]
-    pub fn put(&mut self, byte: u8) {
-        self.bytes[self.length] = byte;
-        self.length += 1;
+    pub fn put(&mut self, at: usize, byte: u8) -> usize {
+        self.bytes[at] = byte;
+        at + 1
     }
 
     /// Copies bytes, for which there has to be room, and for 8 more.
-    pub fn copy(&mut self, from: &[u8]) {
-        let start = self.length;
+    pub fn copy(&mut self, at: usize, from: &[u8]) -> usize {
         let count = from.len();
         if count > 32 {
-            self.bytes[start..start + count].copy_from_slice(from);
+            self.bytes[at..at + count].copy_from_slice(from);
         } else if count < 8 {
-            store(&mut self.bytes, start, load_short(from));
+            store(&mut self.bytes, at, load_short(from));
         } else {
             let mut i = 0;
             while count - i > 8 {
-                store(&mut self.bytes, start + i, load(from, i));
+                store(&mut self.bytes, at + i, load(from, i));
                 i += 8;
             }
             // The last eight bytes may overlap the ones before.
-            store(&mut self.bytes, start + count - 8, load(from, count - 8));
+            store(&mut self.bytes, at + count - 8, load(from, count - 8));
         }
-        self.length = start + count;
+        at + count
     }
 
     /// How much room `escaped` needs for text of this length.
@@ -82,11 +85,31 @@ impl Output {
 
     /// Writes text with its escapes, for which there has to be room. A piece may start or end inside
     /// a character.
-    pub fn escaped(&mut self, text: &[u8]) {
+    #[inline(always)]
+    pub fn escaped(&mut self, at: usize, text: &[u8]) -> usize {
+        // Most keys are this short, and need no escape.
+        let length = text.len();
+        if length < 8 {
+            let word = load_short(text);
+            if stops(word) & ((1 << (length * 8)) - 1) == 0 {
+                store(&mut self.bytes, at, word);
+                return at + length;
+            }
+        }
+        self.escaped_text(at, text)
+    }
+
+    #[inline(never)]
+    fn escaped_text(&mut self, at: usize, text: &[u8]) -> usize {
         let mut i = 0;
-        let mut out = self.length;
+        let mut out = at;
         loop {
-            // Copy eight bytes at a time while none of them needs an escape.
+            // Copy whole blocks, and then eight bytes at a time, while none needs an escape.
+            if text.len() - i >= WIDTH {
+                let plain = copy_text(&text[i..], &mut self.bytes[out..]);
+                i += plain;
+                out += plain;
+            }
             while text.len() - i >= 8 {
                 let word = load(text, i);
                 store(&mut self.bytes, out, word);
@@ -106,96 +129,125 @@ impl Output {
                 let word = load_short(&text[i..]);
                 if stops(word) & ((1 << (left * 8)) - 1) == 0 {
                     store(&mut self.bytes, out, word);
-                    out += left;
-                    break;
+                    return out + left;
                 }
             }
             let byte = text[i];
             i += 1;
             if byte >= 0x20 && byte != b'"' && byte != b'\\' {
-                self.bytes[out] = byte;
-                out += 1;
+                out = self.put(out, byte);
             } else {
-                self.length = out;
-                self.escape(byte);
-                out = self.length;
+                out = self.escape(out, byte);
             }
         }
-        self.length = out;
     }
 
     #[inline(never)]
-    fn escape(&mut self, byte: u8) {
-        self.put(b'\\');
-        match byte {
-            b'"' | b'\\' => self.put(byte),
-            b'\n' => self.put(b'n'),
-            b'\r' => self.put(b'r'),
-            b'\t' => self.put(b't'),
+    fn escape(&mut self, at: usize, byte: u8) -> usize {
+        self.bytes[at] = b'\\';
+        let short = match byte {
+            b'"' | b'\\' => byte,
+            b'\n' => b'n',
+            b'\r' => b'r',
+            b'\t' => b't',
             _ => {
                 let digits = b"0123456789abcdef";
-                self.put(b'u');
-                self.put(b'0');
-                self.put(b'0');
-                self.put(digits[(byte >> 4) as usize]);
-                self.put(digits[(byte & 15) as usize]);
+                self.bytes[at + 1..at + 4].copy_from_slice(b"u00");
+                self.bytes[at + 4] = digits[(byte >> 4) as usize];
+                self.bytes[at + 5] = digits[(byte & 15) as usize];
+                return at + 6;
             }
+        };
+        self.put(at + 1, short)
+    }
+
+    /// Writes a number, for which there has to be room, and for 8 more bytes.
+    #[inline(always)]
+    pub fn number(&mut self, at: usize, value: u64) -> usize {
+        if value < 100 {
+            // A tenth, rounded down.
+            let tens = value * 103 >> 10;
+            let two = (value >= 10) as usize;
+            self.bytes[at] = b'0' + tens as u8;
+            self.bytes[at + two] = b'0' + (value - tens * 10) as u8;
+            at + 1 + two
+        } else if value < EIGHT {
+            self.up_to_eight(at, value)
+        } else {
+            self.long_number(at, value)
         }
     }
 
-    /// Writes a number of at most 20 digits, for which there has to be room.
-    pub fn number(&mut self, value: u64) {
-        let mut count = 1;
-        let mut limit = 10u64;
-        while count < 20 && value >= limit {
-            count += 1;
-            limit = if count < 20 { limit * 10 } else { limit };
-        }
-        self.digits(value, count);
+    #[inline(always)]
+    fn up_to_eight(&mut self, at: usize, value: u64) -> usize {
+        let text = eight_digits(value);
+        // The lowest byte holds the first digit. The last one counts even if it is 0.
+        let zeros = ((text & DIGITS | 1 << 56).trailing_zeros() / 8) as usize;
+        store(&mut self.bytes, at, text >> (zeros * 8));
+        at + 8 - zeros
     }
 
-    /// Writes the last `count` digits of a number.
-    fn digits(&mut self, value: u64, count: usize) {
-        let start = self.length;
-        let mut left = value;
-        let mut at = start + count;
-        while at > start {
-            at -= 1;
-            self.bytes[at] = b'0' + (left % 10) as u8;
-            left /= 10;
-        }
-        self.length = start + count;
+    #[inline(never)]
+    fn long_number(&mut self, at: usize, value: u64) -> usize {
+        let high = value / EIGHT;
+        let middle = if high < EIGHT {
+            self.up_to_eight(at, high)
+        } else {
+            let at = self.up_to_eight(at, high / EIGHT);
+            store(&mut self.bytes, at, eight_digits(high % EIGHT));
+            at + 8
+        };
+        store(&mut self.bytes, middle, eight_digits(value % EIGHT));
+        middle + 8
     }
 
-    /// Writes a number that has few decimals just as `{:?}` would, or gives `false` and writes nothing.
+    /// Writes a number that has few decimals just as `{:?}` would, or gives `None` and writes nothing
+    /// that counts.
     ///
     /// Two decimals of at most 15 digits never round to the same `f64`. So if one of them rounds to
     /// `value`, it is the shortest that does, and that is what `{:?}` looks for.
-    pub fn short_float(&mut self, value: f64) -> bool {
+    pub fn short_float(&mut self, at: usize, value: f64) -> Option<usize> {
         let size = value.abs();
         // The checks also keep out numbers that `{:?}` gives an exponent.
         if size < 1e-3 || size >= 1e9 {
-            return false;
+            return None;
         }
         let millionths = (size * 1e6 + 0.5) as u64;
         // Both are exact, so this division gives the `f64` nearest to the decimal.
         if millionths as f64 / 1e6 != size {
-            return false;
+            return None;
         }
-        if value < 0.0 {
-            self.put(b'-');
-        }
-        self.number(millionths / 1_000_000);
-        self.put(b'.');
-        let mut fraction = millionths % 1_000_000;
-        let mut count = 6;
-        while count > 1 && fraction % 10 == 0 {
-            fraction /= 10;
-            count -= 1;
-        }
-        self.digits(fraction, count);
-        true
+        self.bytes[at] = b'-';
+        let whole = at + (value < 0.0) as usize;
+        let point = self.number(whole, millionths / 1_000_000);
+        self.bytes[point] = b'.';
+        // Without its first two digits, which are 0.
+        let fraction = eight_digits(millionths % 1_000_000) >> 16;
+        store(&mut self.bytes, point + 1, fraction);
+        // The first decimal counts even if it is 0.
+        let count = 8 - ((fraction & DIGITS | 1).leading_zeros() / 8) as usize;
+        Some(point + 1 + count)
     }
+}
+
+const EIGHT: u64 = 100_000_000;
+
+/// The bits of each byte that tell the digits apart.
+const DIGITS: u64 = 0x0F0F_0F0F_0F0F_0F0F;
+
+/// The digits of a number below `EIGHT`, with zeros in front, as text whose first byte is the lowest.
+///
+/// It splits the number into halves, in lanes of one word, three times.
+#[inline(always)]
+fn eight_digits(value: u64) -> u64 {
+    // Two lanes below 10000. Multiplying and shifting divides by 100.
+    let fours = (value / 10000) | (value % 10000) << 32;
+    let hundreds = (fours.wrapping_mul(10486) >> 20) & 0x0000_007F_0000_007F;
+    // Four lanes below 100.
+    let twos = hundreds | fours.wrapping_sub(hundreds.wrapping_mul(100)) << 16;
+    let tens = (twos.wrapping_mul(103) >> 10) & 0x000F_000F_000F_000F;
+    let ones = tens | twos.wrapping_sub(tens.wrapping_mul(10)) << 8;
+    ones | 0x3030_3030_3030_3030
 }
 
 /// Loads fewer than eight bytes, followed by zeros.

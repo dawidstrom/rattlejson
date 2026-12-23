@@ -17,6 +17,7 @@ mod parser;
 mod push;
 mod stack;
 mod stream;
+mod vector;
 mod writer;
 
 #[cfg(test)]

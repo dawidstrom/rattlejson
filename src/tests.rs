@@ -722,3 +722,80 @@ fn fills_its_room_exactly() {
         }
     }
 }
+
+#[test]
+fn reads_strings_around_the_block_sizes() {
+    // One odd piece at every place in text of every length that the scanners treat apart.
+    for length in (0..75).chain(126..131) {
+        for at in 0..length + 1 {
+            let (before, after) = ("x".repeat(at), "y".repeat(length - at));
+            for (raw, decoded) in [("\u{e5}", "\u{e5}"), ("\\\"", "\""), ("\\\\", "\\"), ("\\u00e5", "\u{e5}")] {
+                // What follows the string has bytes that must not count as part of it.
+                let input = format!("[\"{}{}{}\",\"\u{e5}\\n\"]", before, raw, after);
+                let text = format!("{}{}{}", before, decoded, after);
+                for event in [Parser::new(input.as_bytes()).nth(1), Parser::from_text(&input).nth(1)] {
+                    let Some(Ok(Event::String(read))) = event else { panic!("no string in {}", input) };
+                    assert_eq!(read.decode(), text);
+                    assert_eq!(read.as_str().is_none(), raw.starts_with('\\'));
+                }
+
+                let mut writer = Writer::new(Vec::new());
+                writer.string(&text).unwrap();
+                let written = writer.finish().unwrap();
+                let short = if raw == "\\u00e5" { "\u{e5}" } else { raw };
+                assert_eq!(written, format!("\"{}{}{}\"", before, short, after).into_bytes());
+            }
+
+            let mut input = format!("[\"{}?{}\"]", before, after).into_bytes();
+            for (byte, kind) in [(0x1F, ErrorKind::ControlCharacter), (0xFF, ErrorKind::InvalidUtf8)] {
+                input[2 + at] = byte;
+                let Some(Err(error)) = Parser::new(&input).last() else { panic!("no error at {}", at) };
+                assert_eq!(error, Error { kind, offset: 2 + at });
+            }
+        }
+    }
+}
+
+#[test]
+fn reads_numbers_around_the_block_size() {
+    let digits = "12345678901234567890";
+    for whole in 1..digits.len() + 1 {
+        for fraction in 0..digits.len() + 1 {
+            for sign in ["", "-"] {
+                for exponent in ["", "e3", "E-12"] {
+                    let point = if fraction > 0 { "." } else { "" };
+                    let text = format!("{}{}{}{}{}", sign, &digits[..whole], point, &digits[..fraction], exponent);
+                    for (input, place) in [(text.clone(), 0), (format!("[{},\"0000000000000000\"]", text), 1)] {
+                        let Some(Ok(Event::Number(number))) = Parser::from_text(&input).nth(place) else {
+                            panic!("no number in {}", input)
+                        };
+                        assert_eq!(number.as_str(), text);
+                        assert_eq!(number.is_integer(), fraction == 0 && exponent.is_empty());
+                        assert_eq!(number.as_f64(), text.parse::<f64>().unwrap());
+                        assert_eq!(number.as_i64(), text.parse::<i64>().ok());
+                        assert_eq!(number.as_u64(), text.parse::<u64>().ok());
+                    }
+                }
+            }
+        }
+    }
+    for (input, offset) in [("[01,111111111111111]", 2), ("[1.,111111111111111]", 3), ("[-,1111111111111111]", 2)] {
+        refuses(input.as_bytes(), ErrorKind::InvalidNumber, offset);
+    }
+}
+
+#[test]
+fn writes_integers_of_every_length() {
+    let mut power = 1u64;
+    loop {
+        for value in [power - 1, power, power + 1, power.wrapping_mul(9), power / 3 * 2] {
+            let mut writer = Writer::new(Vec::new());
+            writer.u64(value).unwrap();
+            assert_eq!(writer.finish().unwrap(), format!("{}", value).into_bytes());
+        }
+        match power.checked_mul(10) {
+            Some(next) => power = next,
+            None => break,
+        }
+    }
+}
